@@ -23,7 +23,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
     exit 1
 fi
 #═══════════════════════════════════════════════════════════════════════════════
-#  sing-lite v1.2.0 [服务端]
+#  sing-lite v1.2.1 [服务端]
 #  官方 sing-box、Xray 与 Surge 原厂 Snell v5/v6。
 #  配置目录 /etc/sing-lite，快捷命令 vless。
 #  适配: Alpine/Debian/Ubuntu/CentOS
@@ -34,7 +34,7 @@ fi
 #  作者地址:https://docs.vaiox.de/
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="1.2.0"
+readonly VERSION="1.2.1"
 readonly AUTHOR="Zyx0rx"
 readonly REPO_URL="https://github.com/claudeeopussonnet/sing-lite"
 readonly SCRIPT_REPO="claudeeopussonnet/sing-lite"
@@ -274,18 +274,25 @@ _db_touch() {
 _db_apply() { # _db_apply [jq args...] 'filter'
     [[ -f "$DB_FILE" ]] || init_db || return 1
     _db_lock_acquire || return 1
-    local tmp final now
-    tmp=$(mktemp "${DB_FILE}.apply.XXXXXX") || { _db_lock_release; return 1; }
-    final=$(mktemp "${DB_FILE}.final.XXXXXX") || { rm -f "$tmp"; _db_lock_release; return 1; }
+    local final now filter
+    local -a jq_args=()
+    if (( $# == 0 )); then
+        _db_lock_release
+        return 1
+    fi
+    if (( $# > 1 )); then
+        jq_args=("${@:1:$#-1}")
+    fi
+    filter="${!#}"
+    final=$(mktemp "${DB_FILE}.final.XXXXXX") || { _db_lock_release; return 1; }
     now=$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || date '+%Y-%m-%dT%H:%M:%S')
-    if jq "$@" "$DB_FILE" >"$tmp" 2>/dev/null &&
-       jq --arg t "$now" '.meta.updated=$t' "$tmp" >"$final" 2>/dev/null &&
+    if jq "${jq_args[@]}" --arg _db_now "$now" "("$'\n'"${filter}"$'\n'") | .meta.updated = \$_db_now" \
+        "$DB_FILE" >"$final" 2>/dev/null &&
        chmod 600 "$final" && mv "$final" "$DB_FILE"; then
-        rm -f "$tmp"
         _db_lock_release
         return 0
     fi
-    rm -f "$tmp" "$final"
+    rm -f "$final"
     _db_lock_release
     return 1
 }
@@ -342,20 +349,14 @@ db_get_field() {
 # 返回: 端口列表，每行一个端口号
 db_list_ports() {
     local core="$1" protocol="$2"
-    [[ ! -f "$DB_FILE" ]] && return 1
+    [[ -f "$DB_FILE" ]] || return 1
 
-    local config=$(jq --arg c "$core" --arg p "$protocol" \
-        '.[$c][$p] // empty' "$DB_FILE" 2>/dev/null)
-
-    [[ -z "$config" || "$config" == "null" ]] && return 1
-
-    # 检查是否为数组
-    if echo "$config" | jq -e 'type == "array"' >/dev/null 2>&1; then
-        echo "$config" | jq -r '.[].port'
-    else
-        # 兼容旧格式（单个对象）
-        echo "$config" | jq -r '.port // empty'
-    fi
+    jq -er --arg c "$core" --arg p "$protocol" '
+        .[$c][$p] as $cfg |
+        if $cfg == null then empty
+        elif ($cfg | type) == "array" then $cfg[].port // empty
+        else $cfg.port // empty end
+    ' "$DB_FILE" 2>/dev/null
 }
 
 # 获取指定端口的配置
@@ -363,20 +364,16 @@ db_list_ports() {
 # 返回: JSON配置对象
 db_get_port_config() {
     local core="$1" protocol="$2" port="$3"
-    [[ ! -f "$DB_FILE" ]] && return 1
+    [[ -f "$DB_FILE" ]] || return 1
+    [[ "$port" =~ ^[0-9]+$ ]] || return 1
 
-    local config=$(jq --arg c "$core" --arg p "$protocol" \
-        '.[$c][$p] // empty' "$DB_FILE" 2>/dev/null)
-
-    [[ -z "$config" || "$config" == "null" ]] && return 1
-
-    if echo "$config" | jq -e 'type == "array"' >/dev/null 2>&1; then
-        echo "$config" | jq --arg port "$port" '.[] | select(.port == ($port | tonumber))'
-    else
-        # 兼容旧格式
-        local existing_port=$(echo "$config" | jq -r '.port')
-        [[ "$existing_port" == "$port" ]] && echo "$config"
-    fi
+    jq --arg c "$core" --arg p "$protocol" --argjson port "$port" '
+        .[$c][$p] as $cfg |
+        if $cfg == null then empty
+        elif ($cfg | type) == "array" then $cfg[] | select(.port == $port)
+        elif $cfg.port == $port then $cfg
+        else empty end
+    ' "$DB_FILE" 2>/dev/null
 }
 
 # 添加端口实例到协议
@@ -1208,72 +1205,74 @@ db_get_user_days_left() {
     fi
 }
 
+# 批量扫描带有到期日期的用户（单次 jq 扫描替代四层嵌套循环）
+# 输出: core|proto|name|expire_date|enabled
+_db_list_users_with_expiry() {
+    [[ -f "$DB_FILE" ]] || return 1
+    jq -r '
+        ["singbox", "xray"][] as $core |
+        (.[$core] // {}) | to_entries[] |
+        .key as $proto |
+        (if (.value | type) == "array" then [.value[].users // [] | .[]]
+         elif (.value | type) == "object" then (.value.users // [])
+         else [] end) |
+        reduce .[] as $u ({seen:{}, items:[]};
+            if ($u.name // "") != "" and (.seen[$u.name] | not) then
+                .seen[$u.name] = true | .items += [$u]
+            else . end) |
+        .items[] |
+        select((.expire_date // "") != "") |
+        "\($core)|\($proto)|\(.name)|\(.expire_date)|\(if .enabled == null then "" else (.enabled | tostring) end)"
+    ' "$DB_FILE" 2>/dev/null
+}
+
+_date_to_epoch() {
+    local d="$1"
+    date -d "$d" '+%s' 2>/dev/null || date -j -f '%Y-%m-%d' "$d" '+%s' 2>/dev/null
+}
+
 # 获取即将过期的用户列表 (用于提醒)
 # 用法: db_get_expiring_users [天数阈值，默认3]
 # 输出: core|proto|name|expire_date|days_left (每行一个用户)
 db_get_expiring_users() {
-    local threshold="${1:-3}"
-    local today=$(date '+%Y-%m-%d')
+    local threshold="${1:-3}" today today_sec core proto name expire_date enabled expire_sec days_left
+    [[ -f "$DB_FILE" ]] || return 1
 
-    [[ ! -f "$DB_FILE" ]] && return 1
+    today=$(date '+%Y-%m-%d')
+    today_sec=$(_date_to_epoch "$today")
+    [[ -n "$today_sec" ]] || return 0
 
-    # 遍历所有协议的所有用户
-    for core in singbox xray; do
-        local protocols=$(db_list_protocols "$core" 2>/dev/null)
-        [[ -z "$protocols" ]] && continue
-
-        while read -r proto; do
-            [[ -z "$proto" ]] && continue
-            local users=$(db_list_users "$core" "$proto" 2>/dev/null)
-            [[ -z "$users" ]] && continue
-
-            while read -r name; do
-                [[ -z "$name" ]] && continue
-                local days_left=$(db_get_user_days_left "$core" "$proto" "$name")
-                [[ -z "$days_left" ]] && continue
-
-                # 检查是否在阈值范围内 (0 <= days_left <= threshold)
-                if [[ "$days_left" -ge 0 && "$days_left" -le "$threshold" ]]; then
-                    local expire_date=$(db_get_user_expire_date "$core" "$proto" "$name")
-                    echo "${core}|${proto}|${name}|${expire_date}|${days_left}"
-                fi
-            done <<< "$users"
-        done <<< "$protocols"
-    done
+    while IFS='|' read -r core proto name expire_date enabled; do
+        [[ -n "$name" && -n "$expire_date" ]] || continue
+        expire_sec=$(_date_to_epoch "$expire_date")
+        [[ -n "$expire_sec" ]] || continue
+        days_left=$(( (expire_sec - today_sec) / 86400 ))
+        if (( days_left >= 0 && days_left <= threshold )); then
+            printf '%s|%s|%s|%s|%s\n' "$core" "$proto" "$name" "$expire_date" "$days_left"
+        fi
+    done < <(_db_list_users_with_expiry)
 }
 
 # 获取所有已过期的用户列表
 # 用法: db_get_expired_users
 # 输出: core|proto|name|expire_date|days_left (每行一个用户)
 db_get_expired_users() {
-    local today=$(date '+%Y-%m-%d')
+    local today today_sec core proto name expire_date enabled expire_sec days_left
+    [[ -f "$DB_FILE" ]] || return 1
 
-    [[ ! -f "$DB_FILE" ]] && return 1
+    today=$(date '+%Y-%m-%d')
+    today_sec=$(_date_to_epoch "$today")
+    [[ -n "$today_sec" ]] || return 0
 
-    for core in singbox xray; do
-        local protocols=$(db_list_protocols "$core" 2>/dev/null)
-        [[ -z "$protocols" ]] && continue
-
-        while read -r proto; do
-            [[ -z "$proto" ]] && continue
-            local users=$(db_list_users "$core" "$proto" 2>/dev/null)
-            [[ -z "$users" ]] && continue
-
-            while read -r name; do
-                [[ -z "$name" ]] && continue
-                local days_left=$(db_get_user_days_left "$core" "$proto" "$name")
-                [[ -z "$days_left" ]] && continue
-
-                # 已过期: days_left < 0
-                if [[ "$days_left" -lt 0 ]]; then
-                    local expire_date=$(db_get_user_expire_date "$core" "$proto" "$name")
-                    local enabled=$(db_get_user_field "$core" "$proto" "$name" "enabled")
-                    # 只返回仍然启用的过期用户（需要禁用）
-                    [[ "$enabled" == "true" ]] && echo "${core}|${proto}|${name}|${expire_date}|${days_left}"
-                fi
-            done <<< "$users"
-        done <<< "$protocols"
-    done
+    while IFS='|' read -r core proto name expire_date enabled; do
+        [[ -n "$name" && -n "$expire_date" && "$enabled" == "true" ]] || continue
+        expire_sec=$(_date_to_epoch "$expire_date")
+        [[ -n "$expire_sec" ]] || continue
+        days_left=$(( (expire_sec - today_sec) / 86400 ))
+        if (( days_left < 0 )); then
+            printf '%s|%s|%s|%s|%s\n' "$core" "$proto" "$name" "$expire_date" "$days_left"
+        fi
+    done < <(_db_list_users_with_expiry)
 }
 
 #═══════════════════════════════════════════════════════════════════════════════
@@ -2376,8 +2375,13 @@ _fmt_hostport() {
 SHOW_JOIN_CODE="off"
 #═══════════════════════════════════════════════════════════════════════════════
 
-# 颜色
-R='\e[31m'; G='\e[32m'; Y='\e[33m'; C='\e[36m'; M='\e[35m'; W='\e[97m'; D='\e[2m'; NC='\e[0m'
+# 颜色（补齐兼容别名，避免旧代码中的 ${RED}/${YELLOW}/${CYAN}/${GREEN} 失效）
+R='\e[31m'; G='\e[32m'; Y='\e[33m'; B='\e[34m'; C='\e[36m'; M='\e[35m'; W='\e[97m'; D='\e[2m'; BOLD='\e[1m'; NC='\e[0m'
+RED="$R"; GREEN="$G"; YELLOW="$Y"; BLUE="$B"; CYAN="$C"; PURPLE="$M"
+_CACHED_LOGO=""
+_CACHED_LOGO_MODE=""
+_CACHED_DLINE=""
+_CACHED_DLINE_MODE=""
 set -o pipefail
 
 # 日志文件
@@ -2584,12 +2588,14 @@ unregister_protocol() {
 }
 
 get_installed_protocols() {
-    local protocol core
     [[ -f "$DB_FILE" ]] || return 0
-    for protocol in $SINGBOX_PROTOCOLS $XRAY_PROTOCOLS $STANDALONE_PROTOCOLS; do
-        core=$(protocol_db_core "$protocol") || return 1 || return 1
-        db_exists "$core" "$protocol" && printf '%s\n' "$protocol"
-    done
+    jq -r --arg singbox "$SINGBOX_PROTOCOLS" --arg xray "$XRAY_PROTOCOLS" --arg snell "$STANDALONE_PROTOCOLS" '
+        def pick($core; $list):
+            ($list | split(" ")[]) as $p |
+            .[$core][$p] as $v |
+            select($v != null and $v != false and $v != "") | $p;
+        pick("singbox"; $singbox), pick("xray"; $xray), pick("snell"; $snell)
+    ' "$DB_FILE" 2>/dev/null
     return 0
 }
 
@@ -2600,28 +2606,43 @@ is_protocol_installed() {
 }
 
 filter_installed() { # filter_installed "proto1 proto2 ..."
-    local installed; installed=$(get_installed_protocols) || return 0
-    local p
+    local installed p
+    installed=$(get_installed_protocols) || return 0
+    [[ -n "$installed" ]] || return 0
     for p in $1; do
-        grep -qx "$p" <<<"$installed" && echo "$p"
-    done
-}
-
-# 仅枚举 Sing-box 命名空间内已安装的协议。
-get_singbox_protocols() {
-    local protocol
-    for protocol in $SINGBOX_PROTOCOLS; do
-        db_exists singbox "$protocol" && printf '%s\n' "$protocol"
+        [[ $'\n'"$installed"$'\n' == *$'\n'"$p"$'\n'* ]] && printf '%s\n' "$p"
     done
     return 0
 }
 
-get_standalone_protocols() { filter_installed "$STANDALONE_PROTOCOLS"; }
+# 仅枚举 Sing-box 命名空间内已安装的协议。
+get_singbox_protocols() {
+    [[ -f "$DB_FILE" ]] || return 0
+    jq -r --arg list "$SINGBOX_PROTOCOLS" '
+        ($list | split(" ")[]) as $p |
+        .singbox[$p] as $v |
+        select($v != null and $v != false and $v != "") | $p
+    ' "$DB_FILE" 2>/dev/null
+    return 0
+}
+
+get_standalone_protocols() {
+    [[ -f "$DB_FILE" ]] || return 0
+    jq -r --arg list "$STANDALONE_PROTOCOLS" '
+        ($list | split(" ")[]) as $p |
+        .snell[$p] as $v |
+        select($v != null and $v != false and $v != "") | $p
+    ' "$DB_FILE" 2>/dev/null
+    return 0
+}
+
 get_xray_protocols() {
-    local protocol
-    for protocol in $XRAY_PROTOCOLS; do
-        db_exists xray "$protocol" && printf '%s\n' "$protocol"
-    done
+    [[ -f "$DB_FILE" ]] || return 0
+    jq -r --arg list "$XRAY_PROTOCOLS" '
+        ($list | split(" ")[]) as $p |
+        .xray[$p] as $v |
+        select($v != null and $v != false and $v != "") | $p
+    ' "$DB_FILE" 2>/dev/null
     return 0
 }
 
@@ -2640,10 +2661,192 @@ get_xray_protocols() {
 # 使用 jq 动态构建 inbound (重构版 - 只从数据库读取)
 
 #═══════════════════════════════════════════════════════════════════════════════
-# 基础工具函数
+# 基础工具函数与反重力彩色终端 UI 引擎
 #═══════════════════════════════════════════════════════════════════════════════
-_line()  { echo -e "${D}─────────────────────────────────────────────${NC}" >&2; }
-_dline() { echo -e "${C}═════════════════════════════════════════════${NC}" >&2; }
+# 返回终端色彩能力: truecolor | 256 | 16 | none
+_ui_color_mode() {
+    local fd="${1:-2}"
+    if [[ -n "${NO_COLOR+x}" ]]; then
+        printf 'none\n'
+        return 0
+    fi
+    case "${SING_COLOR_MODE:-}" in
+        truecolor|256|16|none)
+            printf '%s\n' "$SING_COLOR_MODE"
+            return 0
+            ;;
+    esac
+    if [[ "${TERM:-dumb}" == dumb ]]; then
+        printf 'none\n'
+        return 0
+    fi
+    if [[ "$fd" == 1 ]]; then
+        [[ -t 1 ]] || { printf 'none\n'; return 0; }
+    else
+        [[ -t 2 ]] || { printf 'none\n'; return 0; }
+    fi
+    case "${COLORTERM:-}" in
+        *truecolor*|*24bit*|*TRUECOLOR*|*24BIT*)
+            printf 'truecolor\n'
+            return 0
+            ;;
+    esac
+    if [[ -n "${WT_SESSION:-}${ITERM_SESSION_ID:-}${KITTY_WINDOW_ID:-}${WEZTERM_EXECUTABLE:-}${TERM_PROGRAM:-}" ]] &&
+       [[ "${TERM_PROGRAM:-}" != "Apple_Terminal" ]]; then
+        printf 'truecolor\n'
+        return 0
+    fi
+    case "${TERM:-}" in
+        *256color*|*direct*|*kitty*|*alacritty*|*wezterm*|*ghostty*)
+            printf '256\n'
+            ;;
+        *)
+            printf '16\n'
+            ;;
+    esac
+}
+
+_ui_tty_stdout() {
+    [[ "$(_ui_color_mode 1)" != none ]]
+}
+
+_ui_sgr_stdout() {
+    if _ui_tty_stdout; then
+        printf '%b' "$1"
+    fi
+}
+
+# 按归一化位置 pos/max_pos 计算反重力多色阶前景色（写入全局变量 _UI_GRADIENT_ESC）
+# 色阶: 电光蓝 #4F8EF7 → 星云青 #22D3EE → 霓虹紫 #A855F7 → 幻彩粉 #EC4899 → 暖珊瑚 #FB7185
+_ui_gradient_escape() {
+    local mode="$1" pos="$2" max_pos="$3"
+    (( max_pos > 0 )) || max_pos=1
+    (( pos < 0 )) && pos=0
+    (( pos > max_pos )) && pos=$max_pos
+    case "$mode" in
+        truecolor)
+            local -a sr=(79 34 168 236 251) sg=(142 211 85 72 113) sb=(247 238 247 153 133)
+            local scaled=$(( pos * 400 / max_pos ))
+            local seg=$(( scaled / 100 ))
+            (( seg >= 4 )) && seg=3
+            local frac=$(( scaled - seg * 100 ))
+            local r=$(( sr[seg] + (sr[seg+1] - sr[seg]) * frac / 100 ))
+            local g=$(( sg[seg] + (sg[seg+1] - sg[seg]) * frac / 100 ))
+            local b=$(( sb[seg] + (sb[seg+1] - sb[seg]) * frac / 100 ))
+            printf -v _UI_GRADIENT_ESC '\033[38;2;%d;%d;%dm' "$r" "$g" "$b"
+            ;;
+        256)
+            local -a p256=(39 45 51 87 147 141 135 171 207 205 211 215)
+            local idx=$(( pos * (${#p256[@]} - 1) / max_pos ))
+            printf -v _UI_GRADIENT_ESC '\033[38;5;%dm' "${p256[idx]}"
+            ;;
+        16)
+            local -a p16=(94 96 95 91 93)
+            local idx=$(( pos * (${#p16[@]} - 1) / max_pos ))
+            printf -v _UI_GRADIENT_ESC '\033[1;%dm' "${p16[idx]}"
+            ;;
+        *)
+            _UI_GRADIENT_ESC=""
+            ;;
+    esac
+}
+
+_ui_build_gradient_rule() {
+    local mode="$1" width="${2:-50}" i out="" last_esc=""
+    local reset=""
+    [[ "$mode" != none ]] && reset=$'\033[0m'
+    out="  "
+    for ((i=0; i<width; i++)); do
+        if [[ "$mode" != none ]]; then
+            _ui_gradient_escape "$mode" "$i" "$((width - 1))"
+            if [[ "$_UI_GRADIENT_ESC" != "$last_esc" ]]; then
+                out+="$_UI_GRADIENT_ESC"
+                last_esc="$_UI_GRADIENT_ESC"
+            fi
+        fi
+        out+="━"
+    done
+    out+="${reset}"$'\n'
+    _CACHED_DLINE="$out"
+    _CACHED_DLINE_MODE="$mode"
+}
+
+_ui_build_logo() {
+    local mode="$1" row_idx col ch glyph out="" last_esc=""
+    local reset=""
+    [[ "$mode" != none ]] && reset=$'\033[0m'
+    # 使用单字节占位符编码 MIHOYO 立体半块字形（#→█ ^→▀ _→▄），
+    # 即使在 LC_ALL=C 下逐字符遍历也不会截断多字节 UTF-8 序列。
+    local -a rows=(
+        "  ##_ _##  ##  ##  ##  _#^^#_  ##  ##  _#^^#_"
+        "  ##^#^##  ##  ##__##  ##  ##   ^##^   ##  ##"
+        "  ##   ##  ##  ##^^##  ##  ##    ##    ##  ##"
+        "  ##   ##  ##  ##  ##  ^#__#^    ##    ^#__#^"
+    )
+    local max_span=57
+    for row_idx in "${!rows[@]}"; do
+        local line="${rows[row_idx]}"
+        local len=${#line}
+        last_esc=""
+        for ((col=0; col<len; col++)); do
+            ch="${line:col:1}"
+            case "$ch" in
+                '#') glyph='█' ;;
+                '^') glyph='▀' ;;
+                '_') glyph='▄' ;;
+                *)
+                    out+="$ch"
+                    continue
+                    ;;
+            esac
+            if [[ "$mode" != none ]]; then
+                _ui_gradient_escape "$mode" "$((col + row_idx * 4))" "$max_span"
+                if [[ "$_UI_GRADIENT_ESC" != "$last_esc" ]]; then
+                    out+="$_UI_GRADIENT_ESC"
+                    last_esc="$_UI_GRADIENT_ESC"
+                fi
+            fi
+            out+="$glyph"
+        done
+        out+="${reset}"$'\n'
+    done
+    _CACHED_LOGO="$out"
+    _CACHED_LOGO_MODE="$mode"
+}
+
+_line() {
+    if [[ "$(_ui_color_mode 2)" == none ]]; then
+        printf '  ──────────────────────────────────────────────────\n' >&2
+    else
+        printf '  %b──────────────────────────────────────────────────%b\n' "$D" "$NC" >&2
+    fi
+}
+_dline() {
+    local mode
+    mode=$(_ui_color_mode 2)
+    [[ "$_CACHED_DLINE_MODE" == "$mode" && -n "$_CACHED_DLINE" ]] || _ui_build_gradient_rule "$mode" 50
+    printf '%s' "$_CACHED_DLINE" >&2
+}
+_section() {
+    local mode
+    mode=$(_ui_color_mode 2)
+    case "$mode" in
+        truecolor) printf '\n  \033[1;38;2;34;211;238m▸\033[0m \033[1;97m%s\033[0m\n' "$1" >&2 ;;
+        256)       printf '\n  \033[1;38;5;45m▸\033[0m \033[1;97m%s\033[0m\n' "$1" >&2 ;;
+        16)        printf '\n  %b▸%b %b%s%b\n' "$C" "$NC" "$W" "$1" "$NC" >&2 ;;
+        *)         printf '\n  ▸ %s\n' "$1" >&2 ;;
+    esac
+}
+_group_label() {
+    local mode
+    mode=$(_ui_color_mode 2)
+    case "$mode" in
+        truecolor) printf '  \033[38;2;168;85;247m▪\033[0m \033[2;97m%s\033[0m\n' "$1" >&2 ;;
+        256)       printf '  \033[38;5;141m▪\033[0m \033[2;97m%s\033[0m\n' "$1" >&2 ;;
+        16)        printf '  %b▪%b %b%s%b\n' "$M" "$NC" "$D" "$1" "$NC" >&2 ;;
+        *)         printf '  ▪ %s\n' "$1" >&2 ;;
+    esac
+}
 _info()  { echo -e "  ${C}▸${NC} $1" >&2; }
 _ok()    { echo -e "  ${G}✓${NC} $1" >&2; _log "OK" "$1"; }
 _err()   { echo -e "  ${R}✗${NC} $1" >&2; _log "ERROR" "$1"; }
@@ -2656,9 +2859,26 @@ _menu_badge() {
 }
 
 _item() {
-    printf '  %b' "$G" >&2
-    _menu_badge "$1" >&2
-    printf '%b %b\n' "$NC" "$2" >&2
+    local key="$1" label="$2" badge_color="$G" mode
+    mode=$(_ui_color_mode 2)
+    if [[ "$mode" == none ]]; then
+        printf '  ' >&2
+        _menu_badge "$key" >&2
+        printf ' %b\n' "$label" >&2
+        return 0
+    fi
+    if [[ "$key" == "0" ]]; then
+        badge_color="$D"
+    elif [[ "$mode" == truecolor ]]; then
+        badge_color='\e[1;38;2;34;211;238m'
+    elif [[ "$mode" == 256 ]]; then
+        badge_color='\e[1;38;5;45m'
+    else
+        badge_color='\e[1;36m'
+    fi
+    printf '  %b' "$badge_color" >&2
+    _menu_badge "$key" >&2
+    printf '%b %b\n' "$NC" "$label" >&2
 }
 _pause() { echo "" >&2; read -rp "  按回车继续..."; }
 
@@ -2688,40 +2908,57 @@ _get_query_param() {
 }
 
 _logo() {
-    printf '%b' "$C" >&2
-    cat >&2 <<'LOGO'
-  __  __ ___ _   _  _____   _____
- |  \/  |_ _| | | |/ _ \ \ / / _ \
- | |\/| || || |_| | | | \ V / | | |
- | |  | || ||  _  | |_| || || |_| |
- |_|  |_|___|_| |_|\___/ |_| \___/
-LOGO
-    printf '%b' "$NC" >&2
+    local mode
+    mode=$(_ui_color_mode 2)
+    [[ "$_CACHED_LOGO_MODE" == "$mode" && -n "$_CACHED_LOGO" ]] || _ui_build_logo "$mode"
+    printf '%s' "$_CACHED_LOGO" >&2
 }
 
 _header() {
-    clear; echo "" >&2
+    [[ ! -t 2 ]] || clear
+    printf '\n' >&2
     _dline
+    printf '\n' >&2
     _logo
-    echo -e "      ${W}sing-lite${NC} ${C}v${VERSION}${NC} ${Y}[服务端]${NC}" >&2
-    echo -e "      ${D}作者: ${AUTHOR}  快捷命令: vless${NC}" >&2
-    echo -e "      ${D}${REPO_URL}${NC}" >&2
+    printf '\n' >&2
+    local mode
+    mode=$(_ui_color_mode 2)
+    case "$mode" in
+        truecolor)
+            printf '  \033[1;97msing-lite\033[0m \033[1;38;2;34;211;238mv%s\033[0m \033[38;2;251;113;133m[服务端]\033[0m  \033[2m│\033[0m  \033[2m命令\033[0m \033[1;38;2;168;85;247mvless\033[0m  \033[2m·  %s\033[0m\n' "$VERSION" "$AUTHOR" >&2
+            printf '  \033[2m%s\033[0m\n' "$REPO_URL" >&2
+            ;;
+        256)
+            printf '  \033[1;97msing-lite\033[0m \033[1;38;5;45mv%s\033[0m \033[38;5;211m[服务端]\033[0m  \033[2m│\033[0m  \033[2m命令\033[0m \033[1;38;5;141mvless\033[0m  \033[2m·  %s\033[0m\n' "$VERSION" "$AUTHOR" >&2
+            printf '  \033[2m%s\033[0m\n' "$REPO_URL" >&2
+            ;;
+        16)
+            echo -e "  ${W}sing-lite${NC} ${C}v${VERSION}${NC} ${Y}[服务端]${NC}  ${D}│  命令${NC} ${M}vless${NC}  ${D}·  ${AUTHOR}${NC}" >&2
+            echo -e "  ${D}${REPO_URL}${NC}" >&2
+            ;;
+        *)
+            printf '  sing-lite v%s [服务端]  │  命令 vless  ·  %s\n' "$VERSION" "$AUTHOR" >&2
+            printf '  %s\n' "$REPO_URL" >&2
+            ;;
+    esac
     _dline
 }
 
 get_protocol() {
     # 多协议模式下返回主协议或第一个协议
-    local installed=$(get_installed_protocols)
+    local installed proto first=""
+    installed=$(get_installed_protocols)
     if [[ -n "$installed" ]]; then
         # 优先返回 Xray 主协议
         for proto in vless-singbox vless vless-xhttp vless-enc socks ss2022; do
-            if echo "$installed" | grep -q "^$proto$"; then
-                echo "$proto"
+            if [[ $'\n'"$installed"$'\n' == *$'\n'"$proto"$'\n'* ]]; then
+                printf '%s\n' "$proto"
                 return
             fi
         done
         # 返回第一个已安装的协议
-        echo "$installed" | head -1
+        IFS= read -r first <<<"$installed"
+        printf '%s\n' "$first"
     elif [[ -f "$CFG/protocol" ]]; then
         cat "$CFG/protocol"
     else
@@ -3885,7 +4122,11 @@ _share_base_name() {
 _build_share_catalog() {
     local ipv4 ipv6 host country records external link node server
     local -A countries=()
-    IFS='|' read -r ipv4 ipv6 <<< "$(get_connection_addresses)"
+    if [[ -n "${_SUB_CONN_ADDRS:-}" ]]; then
+        IFS='|' read -r ipv4 ipv6 <<< "$_SUB_CONN_ADDRS"
+    else
+        IFS='|' read -r ipv4 ipv6 <<< "$(get_connection_addresses)"
+    fi
     host="${ipv4:-$ipv6}"
     country=$(_share_country "$host")
     [[ -z "$host" ]] || countries["$host"]="$country"
@@ -3948,13 +4189,38 @@ _share_external_links() {
     get_all_external_links | awk 'NF && !seen[$0]++'
 }
 
+_SHARE_CATALOG_MAP_SRC=""
+declare -A _SHARE_CATALOG_MAP=()
+
+_ensure_share_catalog_map() {
+    local catalog="${1:-}"
+    [[ "$catalog" == "$_SHARE_CATALOG_MAP_SRC" ]] && return 0
+    _SHARE_CATALOG_MAP=()
+    _SHARE_CATALOG_MAP_SRC="$catalog"
+    [[ -n "$catalog" && "$catalog" != "[]" ]] || return 0
+    local key name
+    while IFS=$'\x1f' read -r key name; do
+        [[ -n "$key" ]] || continue
+        _SHARE_CATALOG_MAP["$key"]="$name"
+    done < <(jq -r '.[] | "\(.key)\u001f\(.name)"' <<<"$catalog" 2>/dev/null)
+}
+
 _local_share_name() {
-    local protocol="$1" host="$2" record="$3" core="${4:-}" name country
+    local protocol="$1" host="$2" record="$3" core="${4:-}" port_hint="${5:-}" user_hint="${6-__unset__}" name="" country key
     [[ -n "$core" ]] || core=$(protocol_db_core "$protocol") || return 1
-    name=$(jq -r --arg core "$core" --arg p "$protocol" --argjson r "$record" '
-        (["local",$core,$p,($r.port | tostring),($r.user_name // "")] | tojson) as $key |
-        .[] | select(.key == $key) | .name
-    ' <<< "${_SHARE_CATALOG:-[]}") || return 1
+    if [[ -n "${_SHARE_CATALOG:-}" && "${_SHARE_CATALOG:-}" != "[]" ]]; then
+        if [[ -n "$port_hint" && "$user_hint" != "__unset__" && "$user_hint" != *['"\'$'\n'$'\r']* ]]; then
+            _ensure_share_catalog_map "$_SHARE_CATALOG"
+            key="[\"local\",\"${core}\",\"${protocol}\",\"${port_hint}\",\"${user_hint}\"]"
+            name="${_SHARE_CATALOG_MAP[$key]:-}"
+        fi
+        if [[ -z "$name" ]]; then
+            name=$(jq -r --arg core "$core" --arg p "$protocol" --argjson r "$record" '
+                (["local",$core,$p,($r.port | tostring),($r.user_name // "")] | tojson) as $key |
+                .[] | select(.key == $key) | .name
+            ' <<< "${_SHARE_CATALOG:-[]}") || return 1
+        fi
+    fi
     if [[ -n "$name" ]]; then
         printf '%s\n' "$name"
     else
@@ -3964,9 +4230,18 @@ _local_share_name() {
 }
 
 _external_share_name() {
-    local link="$1" node="$2" name country
-    name=$(jq -r --arg link "$link" '.[] | select(.key == (["external",$link] | tojson)) | .name' \
-        <<< "${_SHARE_CATALOG:-[]}") || return 1
+    local link="$1" node="$2" name="" country key
+    if [[ -n "${_SHARE_CATALOG:-}" && "${_SHARE_CATALOG:-}" != "[]" ]]; then
+        if [[ "$link" != *['"\'$'\n'$'\r']* ]]; then
+            _ensure_share_catalog_map "$_SHARE_CATALOG"
+            key="[\"external\",\"${link}\"]"
+            name="${_SHARE_CATALOG_MAP[$key]:-}"
+        fi
+        if [[ -z "$name" ]]; then
+            name=$(jq -r --arg link "$link" '.[] | select(.key == (["external",$link] | tojson)) | .name' \
+                <<< "${_SHARE_CATALOG:-[]}") || return 1
+        fi
+    fi
     if [[ -n "$name" ]]; then
         printf '%s\n' "$name"
     else
@@ -5830,7 +6105,7 @@ _snell_v6_base_version() { printf '%s\n' "$1" | sed -E 's/[A-Za-z][A-Za-z0-9._-]
 _get_snell_v6_version() { _get_core_version snell-server-v6; }
 
 _get_core_version() {
-    local core="$1" binary output version saved major
+    local core="$1" binary output version="" saved major first second _rest
     case "$core" in
         singbox|sing-box) core=sing-box ;;
         xray) core=xray ;;
@@ -5842,14 +6117,18 @@ _get_core_version() {
     [[ -x "$binary" ]] || { printf '未安装\n'; return; }
     if [[ "$core" == sing-box ]]; then
         output=$("$binary" version 2>/dev/null) || true
-        version=$(awk 'NR == 1 {print $3}' <<<"$output")
+        read -r _ _ version _rest <<<"$output"
     elif [[ "$core" == xray ]]; then
         output=$("$binary" version 2>/dev/null) || true
-        version=$(awk 'NR == 1 && $1 == "Xray" {print $2}' <<<"$output")
+        read -r first second _rest <<<"$output"
+        [[ "$first" == Xray ]] && version="$second"
     else
         output=$("$binary" --v 2>&1 || "$binary" --version 2>&1 || true)
-        version=$(grep -oE "${major}\.[0-9]+\.[0-9]+([A-Za-z][A-Za-z0-9._-]*)?" <<<"$output" | head -n 1)
-        saved=$(head -n 1 "$CFG/.snell-v${major}-installed-version" 2>/dev/null || true)
+        if [[ "$output" =~ (${major}\.[0-9]+\.[0-9]+([A-Za-z][A-Za-z0-9._-]*)?) ]]; then
+            version="${BASH_REMATCH[1]}"
+        fi
+        saved=""
+        [[ -r "$CFG/.snell-v${major}-installed-version" ]] && IFS= read -r saved <"$CFG/.snell-v${major}-installed-version" || true
         if [[ "$saved" =~ ^${major}\.[0-9]+\.[0-9]+([A-Za-z][A-Za-z0-9._-]*)?$ &&
               ( "$version" == "$saved" || "$version" == "$(_snell_v6_base_version "$saved")" ) ]]; then version="$saved"; fi
     fi
@@ -5914,6 +6193,8 @@ _core_target_version() {
 
 _show_core_versions() {
     local filter="${1:-all}" binary current stable test label
+    local tty=false
+    _ui_tty_stdout && tty=true
     for binary in sing-box xray snell-server-v5 snell-server-v6; do
         case "$binary" in
             sing-box) label=Sing-box; [[ "$filter" == all || "$filter" == singbox ]] || continue ;;
@@ -5925,7 +6206,17 @@ _show_core_versions() {
         [[ "$current" != 未安装 ]] || continue
         stable=$(_core_target_version "$binary" stable 2>/dev/null) || stable=查询失败
         test=$(_core_target_version "$binary" prerelease 2>/dev/null) || test=查询失败
-        printf '  %s 当前: %s  稳定: %s  测试: %s\n' "$label" "$current" "${stable:-查询失败}" "${test:-查询失败}"
+        if [[ "$tty" == true ]]; then
+            local stable_color="$G"
+            [[ "${stable:-查询失败}" == 查询失败 ]] && stable_color="$R"
+            printf '  %b•%b %b%-13s%b  %b当前:%b %b%s%b  %b稳定:%b %b%s%b  %b测试:%b %b%s%b\n' \
+                "$C" "$NC" "$W" "$label" "$NC" \
+                "$D" "$NC" "$C" "$current" "$NC" \
+                "$D" "$NC" "$stable_color" "${stable:-查询失败}" "$NC" \
+                "$D" "$NC" "$Y" "${test:-查询失败}" "$NC"
+        else
+            printf '  %s 当前: %s  稳定: %s  测试: %s\n' "$label" "$current" "${stable:-查询失败}" "${test:-查询失败}"
+        fi
     done
 }
 
@@ -6089,21 +6380,24 @@ _update_core_with_channel_select() {
 }
 
 update_core_menu() {
-    local choice binary i current
+    local choice binary i bin_path
     local -a installed=()
     while true; do
         _header
-        printf '  核心版本管理\n'
+        _section "核心版本管理"
+        _line
         _show_core_versions
+        _line
         installed=(); i=1
         for binary in sing-box xray snell-server-v5 snell-server-v6; do
-            current=$(_get_core_version "$binary")
-            [[ "$current" != 未安装 ]] || continue
+            bin_path=$(_core_binary_path "$binary") || continue
+            [[ -x "$bin_path" ]] || continue
             installed+=("$binary")
             _item "$i" "更新 $binary"
             i=$((i+1))
         done
         _item 0 返回
+        _line
         read -rp '  请选择: ' choice || return
         [[ "$choice" != 0 ]] || return
         if [[ "$choice" =~ ^[1-9][0-9]*$ ]] && ((choice <= ${#installed[@]})); then
@@ -9627,10 +9921,17 @@ start_services() {
     ((failures == 0)) || { _err "$failures 个服务启动失败"; return 1; }
 }
 ensure_singbox_runtime_consistency() {
-    local singbox_protocols=$(get_singbox_protocols)
+    local singbox_protocols
+    singbox_protocols=$(get_singbox_protocols)
     [[ -z "$singbox_protocols" ]] && return 0
     is_paused && return 0
     check_cmd sing-box || return 0
+
+    # 配置已存在、不早于数据库且服务正常运行，直接跳过启动期重型语法检查。
+    if [[ -s "$CFG/singbox.json" && ! "$DB_FILE" -nt "$CFG/singbox.json" ]] &&
+       svc status sing-singbox >/dev/null 2>&1; then
+        return 0
+    fi
 
     local need_rebuild=false
     [[ ! -f "$CFG/singbox.json" ]] && need_rebuild=true
@@ -9655,6 +9956,11 @@ ensure_xray_runtime_consistency() {
     [[ -n "$(get_xray_protocols)" ]] || return 0
     is_paused && return 0
     [[ -x "$CFG/bin/xray" ]] || return 0
+    # 配置已存在、不早于数据库且服务正常运行，直接跳过启动期重型语法检查。
+    if [[ -s "$CFG/xray.json" && ! "$DB_FILE" -nt "$CFG/xray.json" ]] &&
+       svc status sing-xray >/dev/null 2>&1; then
+        return 0
+    fi
     if [[ ! -f "$CFG/xray.json" ]] ||
        ! XRAY_LOCATION_ASSET="$CFG/xray-rules" "$CFG/bin/xray" run -test -format json -c "$CFG/xray.json" >/dev/null 2>&1; then
         _info '检测到 Xray 配置缺失或无效，正在自动重建...'
@@ -11533,12 +11839,21 @@ _routing_core_name() {
 _routing_header() {
     local title="$1" core="${2-${ROUTING_ACTIVE_CORE:-}}" name
     [[ ! -t 1 ]] || clear
-    printf '\n  %s' "$title"
-    if [[ -n "$core" ]]; then
-        name=$(_routing_core_name "$core") || return 1
-        printf ' · %s' "$name"
+    if _ui_tty_stdout; then
+        printf '\n  %b▸%b %b%s%b' "$C" "$NC" "$W" "$title" "$NC"
+        if [[ -n "$core" ]]; then
+            name=$(_routing_core_name "$core") || return 1
+            printf ' %b·%b %b%s%b' "$D" "$NC" "$M" "$name" "$NC"
+        fi
+        printf '\n'
+    else
+        printf '\n  %s' "$title"
+        if [[ -n "$core" ]]; then
+            name=$(_routing_core_name "$core") || return 1
+            printf ' · %s' "$name"
+        fi
+        printf '\n'
     fi
-    printf '\n'
     _line
 }
 
@@ -11551,9 +11866,10 @@ _routing_rules_for_core() {
 }
 
 _show_routing_rules() {
-    local core="$1" rules="${2:-}"
+    local core="$1" rules="${2:-}" tty=false
     [[ -n "$rules" ]] || rules=$(_routing_rules_for_core "$core") || return 1
-    jq -r --arg core "$core" '
+    _ui_tty_stdout && tty=true
+    jq -r --arg core "$core" --argjson tty "$tty" '
         def name:
             if .type == "custom" then
                 "自定义" + (if (.domains // "") != "" then " (" + (.domains[:40]) + ")" else "" end)
@@ -11564,13 +11880,26 @@ _show_routing_rules() {
             if . == "direct" then "直连" elif . == "block" then "拦截" elif . == "warp" then "WARP"
             elif startswith("chain:") then ltrimstr("chain:")
             elif startswith("balancer:") then "负载均衡 (" + ltrimstr("balancer:") + ")" else . end;
-        if length == 0 then "  暂无规则，默认直连"
+        def outbound_color:
+            if . == "direct" then "\u001b[32m"
+            elif . == "block" then "\u001b[31m"
+            elif . == "warp" then "\u001b[36m"
+            else "\u001b[35m" end;
+        if length == 0 then
+            (if $tty then "  \u001b[2m暂无规则，默认直连\u001b[0m" else "  暂无规则，默认直连" end)
         else to_entries[] | .value as $rule |
-            "  " + ((.key+1)|tostring) + ". " + ($rule | name) + " → " + ($rule.outbound | outbound) +
             (if $core == "singbox" and $rule.type != "ads" then
                 {ipv4_only:" [仅 IPv4]", ipv6_only:" [仅 IPv6]", prefer_ipv4:" [优先 IPv4]", prefer_ipv6:" [优先 IPv6]"}[
                     $rule.ip_version // "prefer_ipv4"] // ""
-             else "" end)
+             else "" end) as $ip_tag |
+            if $tty then
+                "  \u001b[36m" + ((.key+1)|tostring) + ".\u001b[0m " +
+                "\u001b[97m" + ($rule | name) + "\u001b[0m \u001b[2m→\u001b[0m " +
+                ($rule.outbound | outbound_color) + ($rule.outbound | outbound) + "\u001b[0m" +
+                (if $ip_tag != "" then "\u001b[2m" + $ip_tag + "\u001b[0m" else "" end)
+            else
+                "  " + ((.key+1)|tostring) + ". " + ($rule | name) + " → " + ($rule.outbound | outbound) + $ip_tag
+            end
         end
     ' <<<"$rules"
 }
@@ -11604,10 +11933,12 @@ _select_routing_core() {
 
 show_routing_status() {
     local core="${1:-${ROUTING_ACTIVE_CORE:-singbox}}" warp_st node_count direct_display="系统默认" direct_ip_version
+    local tty=false
     _routing_core_name "$core" >/dev/null || return 1
+    _ui_tty_stdout && tty=true
     if [[ "$core" == singbox ]]; then
         direct_ip_version=as_is
-        [[ ! -f "$CFG/direct_ip_version" ]] || direct_ip_version=$(cat "$CFG/direct_ip_version") || return 1
+        [[ ! -f "$CFG/direct_ip_version" ]] || IFS= read -r direct_ip_version <"$CFG/direct_ip_version" || return 1
         case "$direct_ip_version" in
             ipv4|ipv4_only) direct_display="仅 IPv4" ;;
             ipv6|ipv6_only) direct_display="仅 IPv6" ;;
@@ -11617,16 +11948,23 @@ show_routing_status() {
             *) direct_display="未知 ($direct_ip_version)" ;;
         esac
     fi
-    printf '  直连: %s\n' "$direct_display"
     warp_st=$(warp_status) || return 1
+    local warp_label="未配置" warp_color="$D"
     case "$warp_st" in
-        connected) printf '  WARP: 已连接\n' ;;
-        registered) printf '  WARP: 已注册，未连接\n' ;;
-        configured) printf '  WARP: 已配置\n' ;;
-        *) printf '  WARP: 未配置\n' ;;
+        connected) warp_label="已连接"; warp_color="$G" ;;
+        registered) warp_label="已注册，未连接"; warp_color="$Y" ;;
+        configured) warp_label="已配置"; warp_color="$C" ;;
     esac
-    node_count=$(db_get_chain_nodes | jq 'length') || return 1
-    printf '  链式节点: %s 个\n' "$node_count"
+    node_count=$(jq -r '(.chain_proxy.nodes // []) | length' "$DB_FILE" 2>/dev/null) || return 1
+    if [[ "$tty" == true ]]; then
+        printf '  %b直连:%b %b%s%b\n' "$D" "$NC" "$W" "$direct_display" "$NC"
+        printf '  %bWARP:%b %b%s%b\n' "$D" "$NC" "$warp_color" "$warp_label" "$NC"
+        printf '  %b链式节点:%b %b%s 个%b\n' "$D" "$NC" "$C" "$node_count" "$NC"
+    else
+        printf '  直连: %s\n' "$direct_display"
+        printf '  WARP: %s\n' "$warp_label"
+        printf '  链式节点: %s 个\n' "$node_count"
+    fi
     _line
     _show_routing_rules "$core" || return 1
     _line
@@ -14511,16 +14849,17 @@ check_bbr_status() {
 # 一键开启 BBR 优化
 enable_bbr() {
     _header
-    echo -e "  ${W}BBR 网络优化${NC}"
+    _section "BBR 网络优化"
     _line
 
     # 检查内核版本
-    local kernel_ver=$(uname -r | cut -d'-' -f1)
-    local kernel_major=$(echo "$kernel_ver" | cut -d'.' -f1)
-    local kernel_minor=$(echo "$kernel_ver" | cut -d'.' -f2)
+    local kernel_full kernel_ver kernel_major kernel_minor
+    IFS= read -r kernel_full </proc/sys/kernel/osrelease 2>/dev/null || kernel_full=$(uname -r)
+    kernel_ver="${kernel_full%%-*}"
+    IFS='.' read -r kernel_major kernel_minor _ <<<"$kernel_ver"
 
     if [[ $kernel_major -lt 4 ]] || [[ $kernel_major -eq 4 && $kernel_minor -lt 9 ]]; then
-        _err "内核版本 $(uname -r) 不支持 BBR (需要 4.9+)"
+        _err "内核版本 ${kernel_full} 不支持 BBR (需要 4.9+)"
         _pause
         return 1
     fi
@@ -14535,20 +14874,20 @@ enable_bbr() {
         virt_type="KVM/VMware"
     fi
 
-    echo -e "  ${C}系统信息${NC}"
-    echo -e "  内核版本: ${G}$(uname -r)${NC} ✓"
-    echo -e "  内存大小: ${G}${mem_mb}MB${NC}"
-    echo -e "  CPU核心数: ${G}${cpu_cores}${NC}"
-    echo -e "  虚拟化类型: ${G}${virt_type}${NC}"
+    _group_label "系统信息"
+    echo -e "  ${D}内核版本:${NC} ${G}${kernel_full}${NC} ${G}✓${NC}"
+    echo -e "  ${D}内存大小:${NC} ${G}${mem_mb}MB${NC}"
+    echo -e "  ${D}CPU核心数:${NC} ${G}${cpu_cores}${NC}"
+    echo -e "  ${D}虚拟化类型:${NC} ${G}${virt_type}${NC}"
     _line
 
     # 检查当前状态
     local current_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
     local current_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null)
 
-    echo -e "  ${C}当前状态${NC}"
-    echo -e "  拥塞控制: ${Y}$current_cc${NC}"
-    echo -e "  队列调度: ${Y}$current_qdisc${NC}"
+    _group_label "当前状态"
+    echo -e "  ${D}拥塞控制:${NC} ${Y}$current_cc${NC}"
+    echo -e "  ${D}队列调度:${NC} ${Y}$current_qdisc${NC}"
 
     # 显示当前 BBR 配置详情（如果已配置）
     local conf_file="/etc/sysctl.d/99-bbr-proxy.conf"
@@ -14835,9 +15174,10 @@ manage_protocol_services() {
 
     while true; do
         _header
-        echo -e "  ${W}协议服务管理${NC}"
+        _section "协议服务管理"
         _line
         show_protocols_overview  # 使用简洁概览
+        _line
 
         _item "1" "重启所有服务"
         _item "2" "停止所有服务"
@@ -14890,7 +15230,8 @@ _protocol_overview_rows() {
 
 # 简洁的协议概览（用于服务管理页面）
 show_protocols_overview() {
-    local rows protocol ports index=0 accent
+    local rows protocol ports index=0 accent mode
+    mode=$(_ui_color_mode 1)
     if (($#)); then
         rows="$1"
     else
@@ -14899,23 +15240,44 @@ show_protocols_overview() {
     while IFS=$'\t' read -r protocol ports; do
         [[ -n "$protocol" ]] || continue
         index=$((index+1))
-        accent='\e[1;96m'
-        ((index % 2 != 0)) || accent='\e[1;95m'
-        printf '  %b[%02d]%b  %b%s%b  %b│ 端口%b %b%s%b\n' \
-            "$accent" "$index" "$NC" '\e[1;97m' "$(get_protocol_name "$protocol")" "$NC" \
-            "$D" "$NC" '\e[1;93m' "${ports:-—}" "$NC"
+        if [[ "$mode" == none ]]; then
+            printf '  [%02d]  %s  │ 端口 %s\n' "$index" "$(get_protocol_name "$protocol")" "${ports:-—}"
+        else
+            case "$mode" in
+                truecolor)
+                    ((index % 2 != 0)) && accent='\e[1;38;2;34;211;238m' || accent='\e[1;38;2;168;85;247m'
+                    ;;
+                256)
+                    ((index % 2 != 0)) && accent='\e[1;38;5;45m' || accent='\e[1;38;5;141m'
+                    ;;
+                *)
+                    ((index % 2 != 0)) && accent='\e[1;96m' || accent='\e[1;95m'
+                    ;;
+            esac
+            printf '  %b[%02d]%b  %b%s%b  %b│ 端口%b %b%s%b\n' \
+                "$accent" "$index" "$NC" '\e[1;97m' "$(get_protocol_name "$protocol")" "$NC" \
+                "$D" "$NC" '\e[1;93m' "${ports:-—}" "$NC"
+        fi
     done <<<"$rows"
 }
 
 show_services_status() {
-    local protocol service status seen=' '
+    local protocol service status status_color dot seen=' ' tty=false
+    _ui_tty_stdout && tty=true
     for protocol in $(get_installed_protocols); do
         service="${PROTO_SVC[$protocol]:-}"
         [[ -n "$service" && "$seen" != *" $service "* ]] || continue
         seen+="$service "
-        status=已停止
-        svc status "$service" >/dev/null 2>&1 && status=运行中
-        printf '  • %s: %s\n' "$service" "$status"
+        if svc status "$service" >/dev/null 2>&1; then
+            status=运行中; status_color="$G"; dot='●'
+        else
+            status=已停止; status_color="$R"; dot='○'
+        fi
+        if [[ "$tty" == true ]]; then
+            printf '  %b%s%b %b%-26s%b %b%s%b\n' "$status_color" "$dot" "$NC" "$W" "$service" "$NC" "$status_color" "$status" "$NC"
+        else
+            printf '  • %s: %s\n' "$service" "$status"
+        fi
     done
 }
 select_port_to_uninstall() {
@@ -16704,14 +17066,70 @@ db_subscription_configs() {
     '
 }
 
+# 单次 jq 输出订阅节点常用标量字段与紧凑配置 JSON（以 \x1f 分隔），
+# 避免在循环内对每个用户反复调用十余次 jq 子进程。
+_db_subscription_rows() {
+    local core="$1" proto="$2" selected_port="${3:-}" selected_user="${4:-}"
+    [[ -f "$DB_FILE" ]] || return 1
+    jq -r --arg core "$core" --arg proto "$proto" \
+        --arg sel_port "$selected_port" --arg sel_user "$selected_user" '
+        .[$core][$proto] // empty |
+        (if type == "array" then .[] elif type == "object" then . else empty end) |
+        . as $cfg |
+        (if has("users") then
+            (.users // [])[] | select(.enabled != false) | . as $user |
+            $cfg + {
+                uuid: ($user.uuid // $cfg.uuid),
+                password: ($user.password //
+                    (if (["hy2", "anytls", "naive", "socks", "ss2022", "ss-legacy"] | index($proto)) != null
+                     then ($user.uuid // $cfg.password) else $cfg.password end)),
+                username: ($user.username //
+                    (if $proto == "socks" or $proto == "naive" then $user.name else $cfg.username end)),
+                user_name: $user.name,
+                share_multi: ([$cfg.users[]? | select(.enabled != false)] | length > 1)
+            } | del(.users)
+        else . end) |
+        select($sel_port == "" or ((.port // "") | tostring) == $sel_port) |
+        select($sel_user == "" or (.user_name // "default") == $sel_user) |
+        [
+            ((.port // "") | tostring),
+            (.user_name // ""),
+            (.uuid // ""),
+            (.sni // ""),
+            (.domain // .sni // ""),
+            (.short_id // ""),
+            (.public_key // ""),
+            (.password // ""),
+            (.username // ""),
+            (.method // ""),
+            (.psk // ""),
+            (.security_mode // "reality"),
+            (.transport // "raw"),
+            (.encryption // "none"),
+            ((.version // "") | tostring),
+            (.mode // "default"),
+            (if .tfo == null then "true" else (.tfo | tostring) end),
+            (.stls_password // ""),
+            (.obfs_password // ""),
+            tojson
+        ] | join("\u001f")
+    ' "$DB_FILE" 2>/dev/null
+}
+
 gen_v2ray_sub() {
     local selected_protocol="${1:-}" selected_port="${2:-}" selected_user="${3:-}"
     local _SHARE_CATALOG="${_SHARE_CATALOG:-}"
     [[ -n "$_SHARE_CATALOG" ]] || _SHARE_CATALOG=$(_build_share_catalog) || return 1
-    local installed=$(get_installed_protocols)
+    _ensure_share_catalog_map "$_SHARE_CATALOG"
+    local installed
+    installed=$(get_installed_protocols)
     local links=""
     local ipv4 ipv6
-    IFS='|' read -r ipv4 ipv6 <<< "$(get_connection_addresses)"
+    if [[ -n "${_SUB_CONN_ADDRS:-}" ]]; then
+        IFS='|' read -r ipv4 ipv6 <<< "$_SUB_CONN_ADDRS"
+    else
+        IFS='|' read -r ipv4 ipv6 <<< "$(get_connection_addresses)"
+    fi
 
     # 获取地区代码
     local country_code=XX
@@ -16726,60 +17144,48 @@ gen_v2ray_sub() {
     if [[ "$installed" =~ (^|[[:space:]])vless(-xhttp)?($|[[:space:]]) ]] && _xray_reality_mlkem_required; then
         xray_mlkem=true
     fi
+    local protocol
     for protocol in $installed; do
         [[ -z "$selected_protocol" || "$protocol" == "$selected_protocol" ]] || continue
-        local core cfg_stream
+        local core row_stream
         core=$(protocol_subscription_db_core "$protocol")
-        cfg_stream=$(db_subscription_configs "$core" "$protocol") || continue
-        [[ -z "$cfg_stream" ]] && continue
+        row_stream=$(_db_subscription_rows "$core" "$protocol" "$selected_port" "$selected_user") || continue
+        [[ -z "$row_stream" ]] && continue
 
-        while IFS= read -r cfg; do
+        local port user_name uuid sni domain short_id public_key password username method psk \
+            security_mode transport encryption version snell_mode snell_tfo stls_password obfs_password cfg
+        while IFS=$'\x1f' read -r port user_name uuid sni domain short_id public_key password username method psk \
+            security_mode transport encryption version snell_mode snell_tfo stls_password obfs_password cfg; do
             [[ -z "$cfg" ]] && continue
-            [[ -z "$selected_port" || "$(jq -r .port <<< "$cfg")" == "$selected_port" ]] || continue
-
-            [[ -z "$selected_user" || "$(jq -r '.user_name // "default"' <<< "$cfg")" == "$selected_user" ]] || continue
-
-            # 提取字段
-            local uuid=$(echo "$cfg" | jq -r '.uuid // empty')
-            local port=$(echo "$cfg" | jq -r '.port // empty')
-            local sni=$(echo "$cfg" | jq -r '.sni // empty')
-            local short_id=$(echo "$cfg" | jq -r '.short_id // empty')
-            local public_key=$(echo "$cfg" | jq -r '.public_key // empty')
-            local password=$(echo "$cfg" | jq -r '.password // empty')
-            local username=$(echo "$cfg" | jq -r '.username // empty')
-            local method=$(echo "$cfg" | jq -r '.method // empty')
-            local psk=$(echo "$cfg" | jq -r '.psk // empty')
 
             # 分享链接使用实例端口。
             local actual_port="$port"
+            local remark=""
+            remark=$(_local_share_name "$protocol" "$server_ip" "$cfg" "$core" "$port" "$user_name") || return 1
 
             local link=""
             case "$protocol" in
                 vless-singbox|vless|vless-xhttp|vless-enc)
-                    local security_mode=$(echo "$cfg" | jq -r '.security_mode // "reality"')
                     if [[ "$protocol" == vless-singbox && "$security_mode" == "encryption" ]]; then
                         _err "Sing-box 不支持 VLESS encryption 模式" >&2; return 1
                     else
-                        local user_name=$(jq -r '.user_name // ""' <<< "$cfg")
-                        local remark=$(_local_share_name "$protocol" "$server_ip" "$cfg" "$core")
                         local mlkem=false
                         [[ "$core" != xray ]] || mlkem="$xray_mlkem"
                         [[ -n "$server_ip" ]] && link=$(gen_xray_vless_link "$server_ip" "$cfg" "$remark" "$mlkem")
                     fi
                     ;;
                 naive)
-                    local domain=$(jq -r '.domain // .sni // ""' <<< "$cfg")
                     link=$(gen_naive_link "$domain" "$actual_port" "$username" "$password" "$country_code")
                     ;;
                 snell-v6)
-                    link=$(gen_snell_link "$server_ip" "$actual_port" "$psk" 6 "$country_code" "$(jq -r '.mode // "default"' <<< "$cfg")" official)
+                    link=$(gen_snell_link "$server_ip" "$actual_port" "$psk" 6 "$country_code" "$snell_mode" official)
                     ;;
                 snell-v6-singbox)
-                    link=$(gen_snell_link "$server_ip" "$actual_port" "$psk" 6 "$country_code" "$(jq -r '.mode // "default"' <<< "$cfg")" singbox)
+                    link=$(gen_snell_link "$server_ip" "$actual_port" "$psk" 6 "$country_code" "$snell_mode" singbox)
                     ;;
                 ss2022-shadowtls)
                     link=$(gen_shadowtls_link "$server_ip" "$actual_port" "$password" "$method" "$sni" \
-                        "$(jq -r .stls_password <<< "$cfg")" "$country_code")
+                        "$stls_password" "$country_code")
                     ;;
                 ss2022)
                     [[ -n "$server_ip" ]] && link=$(gen_ss2022_link "$server_ip" "$actual_port" "$method" "$password" "$country_code")
@@ -16789,7 +17195,7 @@ gen_v2ray_sub() {
                     ;;
                 hy2)
                     [[ -n "$server_ip" ]] && link=$(gen_hy2_link "$server_ip" "$actual_port" "$password" "$sni" "$country_code" \
-                        "$(jq -r '.obfs_password // empty' <<<"$cfg")")
+                        "$obfs_password")
                     ;;
                 tuic)
                     [[ -n "$server_ip" ]] && link=$(gen_tuic_link "$server_ip" "$actual_port" "$uuid" "$password" "$sni" "$country_code")
@@ -16806,10 +17212,10 @@ gen_v2ray_sub() {
             esac
 
             if [[ -n "$link" ]]; then
-                link=$(set_link_name "$link" "$(_local_share_name "$protocol" "$server_ip" "$cfg" "$core")") || return 1
+                link=$(set_link_name "$link" "$remark") || return 1
             fi
             [[ -n "$link" ]] && links+="$link"$'\n'
-        done <<< "$cfg_stream"
+        done <<< "$row_stream"
     done
 
     # 合并外部节点
@@ -16834,9 +17240,15 @@ gen_clash_sub() {
     local selected_protocol="${1:-}" selected_port="${2:-}"
     local _SHARE_CATALOG="${_SHARE_CATALOG:-}"
     [[ -n "$_SHARE_CATALOG" ]] || _SHARE_CATALOG=$(_build_share_catalog) || return 1
-    local installed=$(get_installed_protocols)
+    _ensure_share_catalog_map "$_SHARE_CATALOG"
+    local installed
+    installed=$(get_installed_protocols)
     local ipv4 ipv6
-    IFS='|' read -r ipv4 ipv6 <<< "$(get_connection_addresses)"
+    if [[ -n "${_SUB_CONN_ADDRS:-}" ]]; then
+        IFS='|' read -r ipv4 ipv6 <<< "$_SUB_CONN_ADDRS"
+    else
+        IFS='|' read -r ipv4 ipv6 <<< "$(get_connection_addresses)"
+    fi
     local proxies=""
     local proxy_names=""
 
@@ -16850,42 +17262,35 @@ gen_clash_sub() {
     if [[ "$installed" =~ (^|[[:space:]])vless(-xhttp)?($|[[:space:]]) ]] && _xray_reality_mlkem_required; then
         xray_mlkem=true
     fi
+    local protocol
     for protocol in $installed; do
         [[ -z "$selected_protocol" || "$protocol" == "$selected_protocol" ]] || continue
-        local core cfg_stream
+        local core row_stream
         core=$(protocol_subscription_db_core "$protocol")
-        cfg_stream=$(db_subscription_configs "$core" "$protocol") || continue
-        [[ -z "$cfg_stream" ]] && continue
+        row_stream=$(_db_subscription_rows "$core" "$protocol" "$selected_port" "") || continue
+        [[ -z "$row_stream" ]] && continue
 
-        while IFS= read -r cfg; do
+        local port user_name uuid sni domain short_id public_key password username method psk \
+            security_mode transport encryption version snell_mode snell_tfo stls_password obfs_password cfg
+        while IFS=$'\x1f' read -r port user_name uuid sni domain short_id public_key password username method psk \
+            security_mode transport encryption version snell_mode snell_tfo stls_password obfs_password cfg; do
             [[ -z "$cfg" ]] && continue
-            [[ -z "$selected_port" || "$(jq -r .port <<< "$cfg")" == "$selected_port" ]] || continue
-
-            # 提取字段
-            local uuid=$(echo "$cfg" | jq -r '.uuid // empty')
-            local port=$(echo "$cfg" | jq -r '.port // empty')
-            local sni=$(echo "$cfg" | jq -r '.sni // empty')
-            local short_id=$(echo "$cfg" | jq -r '.short_id // empty')
-            local public_key=$(echo "$cfg" | jq -r '.public_key // empty')
-            local password=$(echo "$cfg" | jq -r '.password // empty')
-            local username=$(echo "$cfg" | jq -r '.username // empty')
-            local method=$(echo "$cfg" | jq -r '.method // empty')
-            local psk=$(echo "$cfg" | jq -r '.psk // empty')
 
             # 分享配置使用实例端口。
             local actual_port="$port"
-
             local name
-            name=$(_local_share_name "$protocol" "$server_ip" "$cfg" "$core") || return 1
+            name=$(_local_share_name "$protocol" "$server_ip" "$cfg" "$core" "$port" "$user_name") || return 1
             local proxy=""
-            local yaml_name=$(jq -rn --arg name "$name" '$name | tojson')
+            local yaml_name
+            if [[ "$name" != *['"\'$'\n'$'\r']* ]]; then
+                yaml_name="\"$name\""
+            else
+                yaml_name=$(jq -rn --arg name "$name" '$name | tojson')
+            fi
 
             case "$protocol" in
             vless-singbox|vless|vless-xhttp|vless-enc)
-                if ! jq -e '(.transport // "raw") as $t |
-                    ($t == "raw" or $t == "tcp") and
-                    (.security_mode // "reality") == "reality" and (.encryption // "none") == "none"' \
-                    <<< "$cfg" >/dev/null; then
+                if [[ ( "$transport" != raw && "$transport" != tcp ) || "$security_mode" != reality || ( -n "$encryption" && "$encryption" != none ) ]]; then
                     printf 'Clash 跳过 VLESS 节点 %s：当前仅导出 RAW REALITY，未支持 XHTTP / VLESS Encryption。\n' "$name" >&2
                     continue
                 fi
@@ -16897,15 +17302,15 @@ gen_clash_sub() {
     type: vless
     server: \"$server_ip\"
     port: $actual_port
-    uuid: $(jq -r '.uuid | tojson' <<< "$cfg")
+    uuid: \"$uuid\"
     network: tcp
     tls: true
     udp: true
     flow: xtls-rprx-vision
-    servername: $(jq -r '.sni | tojson' <<< "$cfg")
+    servername: \"$sni\"
     reality-opts:
-      public-key: $(jq -r '.public_key | tojson' <<< "$cfg")
-      short-id: $(jq -r '.short_id // "" | tojson' <<< "$cfg")$mlkem_line
+      public-key: \"$public_key\"
+      short-id: \"$short_id\"$mlkem_line
     client-fingerprint: chrome"
                 ;;
             ss2022)
@@ -16934,10 +17339,12 @@ gen_clash_sub() {
     password: $password
     sni: $sni
     skip-cert-verify: true"
-                local obfs
-                obfs=$(jq -r '.obfs_password // empty | tojson' <<<"$cfg") || return 1
-                if [[ -n "$proxy" && -n "$obfs" && "$obfs" != '""' ]]; then
-                    proxy+=$'\n    obfs: salamander\n    obfs-password: '"$obfs"
+                if [[ -n "$proxy" && -n "$obfs_password" ]]; then
+                    local obfs
+                    obfs=$(jq -r '.obfs_password // empty | tojson' <<<"$cfg") || return 1
+                    if [[ -n "$obfs" && "$obfs" != '""' ]]; then
+                        proxy+=$'\n    obfs: salamander\n    obfs-password: '"$obfs"
+                    fi
                 fi
                 ;;
             tuic)
@@ -16968,7 +17375,7 @@ gen_clash_sub() {
                 proxies+="$proxy"$'\n'
                 proxy_names+="      - $yaml_name"$'\n'
             fi
-        done <<< "$cfg_stream"
+        done <<< "$row_stream"
     done
 
     # 合并外部节点
@@ -17025,9 +17432,15 @@ gen_surge_sub() {
     local selected_protocol="${1:-}" selected_port="${2:-}"
     local _SHARE_CATALOG="${_SHARE_CATALOG:-}"
     [[ -n "$_SHARE_CATALOG" ]] || _SHARE_CATALOG=$(_build_share_catalog) || return 1
-    local installed=$(get_installed_protocols)
+    _ensure_share_catalog_map "$_SHARE_CATALOG"
+    local installed
+    installed=$(get_installed_protocols)
     local ipv4 ipv6
-    IFS='|' read -r ipv4 ipv6 <<< "$(get_connection_addresses)"
+    if [[ -n "${_SUB_CONN_ADDRS:-}" ]]; then
+        IFS='|' read -r ipv4 ipv6 <<< "$_SUB_CONN_ADDRS"
+    else
+        IFS='|' read -r ipv4 ipv6 <<< "$(get_connection_addresses)"
+    fi
     local proxies=""
     local proxy_names=""
 
@@ -17037,31 +17450,23 @@ gen_surge_sub() {
         server_ip="[$ipv6]"
     fi
 
+    local protocol
     for protocol in $installed; do
         [[ -z "$selected_protocol" || "$protocol" == "$selected_protocol" ]] || continue
         # 使用统一记录流读取单端口和多端口配置。
-        local core cfg_stream
+        local core row_stream
         core=$(protocol_subscription_db_core "$protocol")
-        cfg_stream=$(db_subscription_configs "$core" "$protocol") || continue
-        [[ -z "$cfg_stream" ]] && continue
+        row_stream=$(_db_subscription_rows "$core" "$protocol" "$selected_port" "") || continue
+        [[ -z "$row_stream" ]] && continue
 
-        while IFS= read -r cfg; do
+        local port user_name uuid sni domain short_id public_key password username method psk \
+            security_mode transport encryption version snell_mode snell_tfo stls_password obfs_password cfg
+        while IFS=$'\x1f' read -r port user_name uuid sni domain short_id public_key password username method psk \
+            security_mode transport encryption version snell_mode snell_tfo stls_password obfs_password cfg; do
             [[ -z "$cfg" ]] && continue
-            [[ -z "$selected_port" || "$(jq -r .port <<< "$cfg")" == "$selected_port" ]] || continue
 
-            # 提取字段
-            local uuid=$(echo "$cfg" | jq -r '.uuid // empty')
-            local port=$(echo "$cfg" | jq -r '.port // empty')
-            local sni=$(echo "$cfg" | jq -r '.sni // empty')
-            local password=$(echo "$cfg" | jq -r '.password // empty')
-            local method=$(echo "$cfg" | jq -r '.method // empty')
-            local psk=$(echo "$cfg" | jq -r '.psk // empty')
-            local version=$(echo "$cfg" | jq -r '.version // empty')
-            local snell_mode=$(echo "$cfg" | jq -r '.mode // "default"')
-            local snell_tfo=$(echo "$cfg" | jq -r 'if .tfo == null then "true" else .tfo | tostring end')
-            local stls_password=$(echo "$cfg" | jq -r '.stls_password // empty')
             local name
-            name=$(_local_share_name "$protocol" "$server_ip" "$cfg" "$core") || return 1
+            name=$(_local_share_name "$protocol" "$server_ip" "$cfg" "$core" "$port" "$user_name") || return 1
             local proxy=""
 
             case "$protocol" in
@@ -17075,7 +17480,7 @@ gen_surge_sub() {
                     proxy="$name = ss, $server_ip, $port, encrypt-method=$method, password=$password, shadow-tls-password=$stls_password, shadow-tls-sni=$sni, shadow-tls-version=3"
                     ;;
                 socks)
-                    proxy="$name = socks5, $server_ip, $port, username=$(jq -r '.username // ""' <<< "$cfg"), password=$password"
+                    proxy="$name = socks5, $server_ip, $port, username=$username, password=$password"
                     ;;
                 ss2022)
                     [[ -n "$server_ip" ]] && proxy="$name = ss, $server_ip, $port, encrypt-method=$method, password=$password"
@@ -17085,8 +17490,10 @@ gen_surge_sub() {
                     ;;
                 hy2)
                     if [[ -n "$server_ip" ]]; then
-                        local obfs
-                        obfs=$(_hy2_surge_obfs "$cfg") || return 1
+                        local obfs=""
+                        if [[ -n "$obfs_password" ]]; then
+                            obfs=$(_hy2_surge_obfs "$cfg") || return 1
+                        fi
                         proxy="$name = hysteria2, $server_ip, $port, password=$password, sni=$sni, skip-cert-verify=true$obfs"
                     fi
                     ;;
@@ -17110,7 +17517,7 @@ gen_surge_sub() {
                 [[ -n "$proxy_names" ]] && proxy_names+=", "
                 proxy_names+="$name"
             fi
-        done <<< "$cfg_stream"
+        done <<< "$row_stream"
     done
 
     # 合并支持的外部节点。
@@ -17146,8 +17553,11 @@ EOF
 
 # 生成订阅文件
 generate_sub_files() {
+    local _SUB_CONN_ADDRS=""
+    _SUB_CONN_ADDRS=$(get_connection_addresses)
     local _SHARE_CATALOG="${_SHARE_CATALOG:-}"
     [[ -n "$_SHARE_CATALOG" ]] || _SHARE_CATALOG=$(_build_share_catalog) || return 1
+    _ensure_share_catalog_map "$_SHARE_CATALOG"
     local sub_uuid=$(get_sub_uuid)
     local sub_dir="$CFG/subscription/$sub_uuid"
     mkdir -p "$sub_dir"
@@ -17323,26 +17733,26 @@ show_sub_links() {
 manage_subscription() {
     while true; do
         _header
-        echo -e "  ${W}订阅服务管理${NC}"
+        _section "订阅服务管理"
         _line
 
         if [[ -f "$CFG/sub.info" ]]; then
             # 清除变量避免污染
             local sub_uuid="" sub_port="" sub_domain="" sub_https=""
             _load_sub_info "$CFG/sub.info" || { _warn "订阅配置格式无效"; return 1; }
-            echo -e "  状态: ${G}已配置${NC}"
-            echo -e "  端口: ${G}$sub_port${NC}"
-            [[ -n "$sub_domain" ]] && echo -e "  域名: ${G}$sub_domain${NC}"
-            echo -e "  HTTPS: ${G}$sub_https${NC}"
-            echo ""
+            echo -e "  ${D}状态:${NC}  ${G}● 已配置${NC}"
+            echo -e "  ${D}端口:${NC}  ${C}$sub_port${NC}"
+            [[ -n "$sub_domain" ]] && echo -e "  ${D}域名:${NC}  ${W}$sub_domain${NC}"
+            echo -e "  ${D}HTTPS:${NC} ${G}$sub_https${NC}"
+            _line
             _item "1" "查看订阅链接"
             _item "2" "更新订阅内容"
             _item "3" "外部节点管理"
             _item "4" "重新配置"
             _item "5" "停用订阅服务"
         else
-            echo -e "  状态: ${D}未配置${NC}"
-            echo ""
+            echo -e "  ${D}状态:${NC}  ${D}○ 未配置${NC}"
+            _line
             _item "1" "启用订阅服务"
             _item "2" "外部节点管理"
         fi
@@ -17659,14 +18069,14 @@ HTMLEOF
 
 show_logs() {
     _header
-    echo -e "  ${W}运行日志${NC}"
+    _section "运行日志"
     _line
 
-    echo -e "  ${G}$(_menu_badge "1")${NC} 查看脚本日志 (最近 50 行)"
-    echo -e "  ${G}$(_menu_badge "2")${NC} 查看 Watchdog 日志 (最近 50 行)"
-    echo -e "  ${G}$(_menu_badge "3")${NC} 查看服务日志 (按协议选择)"
-    echo -e "  ${G}$(_menu_badge "4")${NC} 实时跟踪脚本日志"
-    echo -e "  ${G}$(_menu_badge "0")${NC} 返回"
+    _item "1" "查看脚本日志 (最近 50 行)"
+    _item "2" "查看 Watchdog 日志 (最近 50 行)"
+    _item "3" "查看服务日志 (按协议选择)"
+    _item "4" "实时跟踪脚本日志"
+    _item "0" "返回"
     _line
 
     read -rp "  请选择: " log_choice
@@ -17739,28 +18149,47 @@ show_service_logs() {
     else journalctl -u "$service" --no-pager -n 50; fi
     _pause
 }
+# 单次 jq 汇总所有已安装协议及其用户数量（输出 core\tproto\tcount）
+_db_protocol_user_counts() {
+    [[ -f "$DB_FILE" ]] || return 0
+    jq -r --arg singbox "$SINGBOX_PROTOCOLS" --arg xray "$XRAY_PROTOCOLS" --arg snell "$STANDALONE_PROTOCOLS" '
+        def count_users($cfg):
+            if $cfg == null then 0
+            elif ($cfg | type) == "array" then
+                ($cfg | map(.users // [] | length) | add // 0) as $t |
+                if $t > 0 then $t else [$cfg[] | select(.uuid != null or .password != null)] | length end
+            elif ($cfg | type) == "object" then
+                ($cfg.users // [] | length) as $l |
+                if $l > 0 then $l elif ($cfg.uuid != null or $cfg.password != null) then 1 else 0 end
+            else 0 end;
+        def rows($core; $list):
+            ($list | split(" ")[]) as $p |
+            .[$core][$p] as $cfg |
+            select($cfg != null and $cfg != false and $cfg != "") |
+            [$core, $p, (count_users($cfg) | tostring)] | @tsv;
+        rows("singbox"; $singbox), rows("xray"; $xray), rows("snell"; $snell)
+    ' "$DB_FILE" 2>/dev/null
+}
+
 _select_protocol_for_users() {
-    local protocols=$(db_get_all_protocols)
-    [[ -z "$protocols" ]] && { _err "没有已安装的协议"; return 1; }
+    local rows core proto user_count proto_name
+    rows=$(_db_protocol_user_counts)
+    [[ -z "$rows" ]] && { _err "没有已安装的协议"; return 1; }
 
     echo ""
-    _line
-    echo -e "  ${W}选择协议${NC}"
+    _section "选择协议"
     _line
 
     local i=1
     local proto_array=()
-    while IFS= read -r proto; do
+    while IFS=$'\t' read -r core proto user_count; do
         [[ -z "$proto" ]] && continue
         { is_standalone_protocol "$proto" || is_singbox_snell_protocol "$proto"; } && continue
-        local core
-        core=$(protocol_db_core "$proto") || continue
-        local user_count=$(db_count_users "$core" "$proto")
-        local proto_name=$(get_protocol_name "$proto")
+        proto_name=$(get_protocol_name "$proto")
         _item "$i" "$proto_name ${D}($user_count 用户)${NC}"
         proto_array+=("$core:$proto")
         ((i++))
-    done <<< "$protocols"
+    done <<< "$rows"
 
     _item "0" "返回"
     _line
@@ -17779,17 +18208,51 @@ _select_protocol_for_users() {
     done
 }
 
-# 显示用户列表
+# 显示用户列表（单次 jq 批量提取）
 _show_users_list() {
-    local core="$1" proto="$2" name enabled expire
-    printf '  %-20s %-10s %s\n' 用户名 状态 到期日期
-    while IFS= read -r name; do
+    local core="$1" proto="$2" name enabled expire tty=false
+    _ui_tty_stdout && tty=true
+    if [[ "$tty" == true ]]; then
+        printf '  %b%-20s %-10s %s%b\n' "$D" '用户名' '状态' '到期日期' "$NC"
+        _line
+    else
+        printf '  %-20s %-10s %s\n' 用户名 状态 到期日期
+    fi
+    [[ -f "$DB_FILE" ]] || return 0
+    while IFS=$'\t' read -r name enabled expire; do
         [[ -n "$name" ]] || continue
-        enabled=$(db_get_user_field "$core" "$proto" "$name" enabled)
-        expire=$(db_get_user_expire_date "$core" "$proto" "$name")
-        [[ "$enabled" == false ]] && enabled=已禁用 || enabled=已启用
-        printf '  %-20s %-10s %s\n' "$name" "$enabled" "${expire:-永不过期}"
-    done < <(db_list_users "$core" "$proto")
+        local state_text="已启用" state_color="$G"
+        if [[ "$enabled" == false ]]; then
+            state_text="已禁用"; state_color="$R"
+        fi
+        if [[ "$tty" == true ]]; then
+            printf '  %b%-20s%b %b%-10s%b %b%s%b\n' \
+                "$W" "$name" "$NC" "$state_color" "$state_text" "$NC" "$D" "${expire:-永不过期}" "$NC"
+        else
+            printf '  %-20s %-10s %s\n' "$name" "$state_text" "${expire:-永不过期}"
+        fi
+    done < <(jq -r --arg c "$core" --arg p "$proto" '
+        .[$c][$p] as $cfg |
+        if $cfg == null then empty
+        elif ($cfg | type) == "array" then
+            [$cfg[].users // [] | .[]] as $all |
+            if ($all | length) > 0 then
+                reduce $all[] as $u ({seen:{}, items:[]};
+                    if ($u.name // "") != "" and (.seen[$u.name] | not) then
+                        .seen[$u.name] = true | .items += [$u]
+                    else . end) | .items[] |
+                [.name, (if .enabled == false then "false" else "true" end), (.expire_date // "")] | @tsv
+            elif any($cfg[]; .uuid != null or .password != null) then
+                ["default", "true", ""] | @tsv
+            else empty end
+        elif ($cfg | type) == "object" then
+            if ($cfg.users // [] | length) > 0 then
+                $cfg.users[] | [.name, (if .enabled == false then "false" else "true" end), (.expire_date // "")] | @tsv
+            elif ($cfg.uuid != null or $cfg.password != null) then
+                ["default", "true", ""] | @tsv
+            else empty end
+        else empty end
+    ' "$DB_FILE" 2>/dev/null)
 }
 
 # 生成用户的分享链接（根据协议类型）
@@ -18651,24 +19114,23 @@ _configure_tg_notify() {
 manage_users() {
     while true; do
         _header
-        echo -e "  ${W}用户管理${NC}"
-        _dline
+        _section "用户管理"
+        _line
 
-        # 显示所有协议的用户统计
-        local protocols=$(db_get_all_protocols)
-        if [[ -n "$protocols" ]]; then
-            echo -e "  ${D}已安装协议:${NC}"
-            while IFS= read -r proto; do
+        # 单次 jq 统计所有已安装协议的用户数
+        local rows core proto user_count proto_name
+        rows=$(_db_protocol_user_counts)
+        if [[ -n "$rows" ]]; then
+            _group_label "已安装协议"
+            while IFS=$'\t' read -r core proto user_count; do
                 [[ -z "$proto" ]] && continue
-                local core
-                core=$(protocol_db_core "$proto") || continue
-                local user_count=$(db_count_users "$core" "$proto")
-                local proto_name=$(get_protocol_name "$proto")
-                echo -e "  • $proto_name: ${G}$user_count${NC} 用户"
-            done <<< "$protocols"
+                proto_name=$(get_protocol_name "$proto")
+                echo -e "  ${C}•${NC} ${W}$proto_name${NC}  ${D}│${NC}  ${G}$user_count${NC} ${D}用户${NC}"
+            done <<< "$rows"
         fi
 
         _line
+        _group_label "账号操作"
         _item "1" "查看用户列表"
         _item "2" "添加用户"
         _item "3" "删除用户"
@@ -18676,7 +19138,6 @@ manage_users() {
         _item "e" "设置到期日期"
         _item "r" "修改用户路由"
         _item "s" "查看用户分享链接"
-        _line
         _line
         _item "t" "TG 通知配置"
         _item "0" "返回"
@@ -19591,6 +20052,39 @@ do_update() {
     return "$rc"
 }
 
+# 纯 Bash 一次性读取并缓存宿主机系统与内核版本，避免菜单循环重复 fork。
+_CACHED_OS_VERSION=""
+_CACHED_KERNEL_VERSION=""
+_load_host_summary() {
+    if [[ -z "$_CACHED_OS_VERSION" ]]; then
+        local os_version="$DISTRO" k v version_id=""
+        if [[ -r /etc/os-release ]]; then
+            while IFS='=' read -r k v; do
+                if [[ "$k" == "VERSION_ID" ]]; then
+                    version_id="${v//\"/}"
+                    break
+                fi
+            done </etc/os-release
+        elif [[ -r /etc/lsb-release ]]; then
+            while IFS='=' read -r k v; do
+                if [[ "$k" == "DISTRIB_RELEASE" ]]; then
+                    version_id="${v//\"/}"
+                    break
+                fi
+            done </etc/lsb-release
+        fi
+        [[ -n "$version_id" ]] && os_version="$DISTRO $version_id"
+        _CACHED_OS_VERSION="$os_version"
+    fi
+    if [[ -z "$_CACHED_KERNEL_VERSION" ]]; then
+        if [[ -r /proc/sys/kernel/osrelease ]]; then
+            IFS= read -r _CACHED_KERNEL_VERSION </proc/sys/kernel/osrelease
+        else
+            _CACHED_KERNEL_VERSION=$(uname -r)
+        fi
+    fi
+}
+
 main_menu() {
     check_root
     init_log  # 初始化日志
@@ -19605,44 +20099,44 @@ main_menu() {
     # 兼容旧定时规则：补齐 cron PATH，并确认守护进程确实运行。
     repair_scheduled_jobs
 
-
-
-    _check_script_update || _warn "脚本更新检查失败，请稍后重试"
+    _load_host_summary
+    local cached_singbox_ver="" cached_xray_ver="" core_versions_dirty=true
 
     while true; do
         _header
-        echo -e "  ${W}服务端管理${NC}"
+        _section "服务端管理"
 
-        # 获取系统版本信息
-        local os_version="$DISTRO"
-        if [[ -f /etc/os-release ]]; then
-            local version_id=$(grep "^VERSION_ID=" /etc/os-release | cut -d'=' -f2 | tr -d '"')
-            [[ -n "$version_id" ]] && os_version="$DISTRO $version_id"
-        elif [[ -f /etc/lsb-release ]]; then
-            local version_id=$(grep "^DISTRIB_RELEASE=" /etc/lsb-release | cut -d'=' -f2)
-            [[ -n "$version_id" ]] && os_version="$DISTRO $version_id"
+        # 仅在首次进入或执行安装/核心更新/卸载后刷新核心版本，消除重绘开销。
+        if [[ "$core_versions_dirty" == true ]]; then
+            cached_singbox_ver=$(_get_core_version "sing-box")
+            if [[ -x "$CFG/bin/xray" ]]; then
+                cached_xray_ver=$(_get_core_version xray)
+            else
+                cached_xray_ver=""
+            fi
+            core_versions_dirty=false
         fi
 
-        # 获取内核版本
-        local kernel_version=$(uname -r)
-
-
-        # 获取核心版本及状态（使用公共方法）
-        local singbox_ver_with_status
-        singbox_ver_with_status=$(_get_core_version "sing-box")
         local script_update_ver=""
         if _has_script_update; then
             script_update_ver=$(_get_script_update_info)
         fi
 
-        # 显示版本信息（已包含状态标识）
-        echo -e "  ${D}系统: ${os_version} | ${kernel_version}${NC}"
-        echo -e "  ${D}核心: Sing-box ${singbox_ver_with_status}${NC}"
-        if [[ -x "$CFG/bin/xray" ]]; then
-            echo -e "  ${D}核心: Xray $(_get_core_version xray)${NC}"
+        # 紧凑系统与核心摘要栏
+        local sb_ver_color="$C"
+        [[ "$cached_singbox_ver" == 未安装 ]] && sb_ver_color="$D"
+        printf '  %b系统%b  %b%s%b  %b│%b  %b%s%b\n' \
+            "$D" "$NC" "$W" "$_CACHED_OS_VERSION" "$NC" "$D" "$NC" "$D" "$_CACHED_KERNEL_VERSION" "$NC"
+        if [[ -n "$cached_xray_ver" ]]; then
+            printf '  %b核心%b  %bSing-box%b %b%s%b  %b│%b  %bXray%b %b%s%b\n' \
+                "$D" "$NC" "$D" "$NC" "$sb_ver_color" "$cached_singbox_ver" "$NC" \
+                "$D" "$NC" "$D" "$NC" "$M" "$cached_xray_ver" "$NC"
+        else
+            printf '  %b核心%b  %bSing-box%b %b%s%b\n' \
+                "$D" "$NC" "$D" "$NC" "$sb_ver_color" "$cached_singbox_ver" "$NC"
         fi
         if [[ -n "$script_update_ver" ]]; then
-            echo -e "  ${Y}提示: 脚本有新版本 v${script_update_ver}，可在菜单选择「检查脚本更新」${NC}"
+            echo -e "  ${Y}▸ 提示: 脚本有新版本 v${script_update_ver}，可在菜单选择「检查脚本更新」${NC}"
         fi
         echo ""
         show_status
@@ -19652,35 +20146,39 @@ main_menu() {
         # 复用 show_status 缓存的结果，避免重复查询数据库
         local installed="$_INSTALLED_CACHE"
         if [[ -n "$installed" ]]; then
-            # 多协议服务端菜单
-            _item "1" "安装新协议 (多协议共存)"
-            _item "2" "核心版本管理 (Sing-box/Snell v5/v6)"
+            # 多协议服务端菜单（按功能分区，编号保持不变）
+            _group_label "协议与用户"
+            _item "1" "安装新协议 ${D}(多协议共存)${NC}"
+            _item "2" "核心版本管理 ${D}(Sing-box / Xray / Snell)${NC}"
             _item "3" "卸载指定协议"
-            _item "4" "用户管理 (多用户/到期/通知)"
-            echo -e "  ${D}───────────────────────────────────────────${NC}"
+            _item "4" "用户管理 ${D}(多用户 / 到期 / 通知)${NC}"
+            echo ""
+            _group_label "配置与网络"
             _item "5" "查看协议配置"
             _item "6" "订阅服务管理"
             _item "7" "管理协议服务"
             _item "8" "分流管理"
             _item "9" "端口转发"
-            echo -e "  ${D}───────────────────────────────────────────${NC}"
+            echo ""
+            _group_label "系统与维护"
             _item "10" "BBR 网络优化"
             _item "11" "查看运行日志"
-            echo -e "  ${D}───────────────────────────────────────────${NC}"
             local script_update_item="检查脚本更新"
             [[ -n "$script_update_ver" ]] && script_update_item="检查脚本更新 ${Y}[有更新 v${script_update_ver}]${NC}"
             _item "12" "$script_update_item"
             _item "13" "完全卸载"
         else
+            _group_label "快速开始"
             _item "1" "安装协议"
-            echo -e "  ${D}───────────────────────────────────────────${NC}"
+            echo ""
+            _group_label "网络与维护"
             _item "2" "端口转发"
             _item "3" "BBR 网络优化"
-            echo -e "  ${D}───────────────────────────────────────────${NC}"
             local script_update_item="检查脚本更新"
             [[ -n "$script_update_ver" ]] && script_update_item="检查脚本更新 ${Y}[有更新 v${script_update_ver}]${NC}"
             _item "4" "$script_update_item"
         fi
+        _line
         _item "0" "退出"
         _line
 
@@ -19689,9 +20187,9 @@ main_menu() {
         local skip_pause=false
         if [[ -n "$installed" ]]; then
             case $choice in
-                1) do_install_server; skip_pause=true ;;
-                2) update_core_menu; skip_pause=true ;;
-                3) uninstall_specific_protocol; skip_pause=true ;;
+                1) do_install_server; core_versions_dirty=true; skip_pause=true ;;
+                2) update_core_menu; core_versions_dirty=true; skip_pause=true ;;
+                3) uninstall_specific_protocol; core_versions_dirty=true; skip_pause=true ;;
                 4) manage_users; skip_pause=true ;;
                 5) show_all_protocols_info; skip_pause=true ;;
                 6) manage_subscription; skip_pause=true ;;
@@ -19701,13 +20199,13 @@ main_menu() {
                 10) enable_bbr; skip_pause=true ;;
                 11) show_logs; skip_pause=true ;;
                 12) do_update ;;
-                13) do_uninstall ;;
+                13) do_uninstall; core_versions_dirty=true ;;
                 0) exit 0 ;;
                 *) _err "无效选择"; skip_pause=true ;;
             esac
         else
             case $choice in
-                1) do_install_server; skip_pause=true ;;
+                1) do_install_server; core_versions_dirty=true; skip_pause=true ;;
                 2) manage_port_forwarding_backends; skip_pause=true ;;
                 3) enable_bbr; skip_pause=true ;;
                 4) do_update ;;

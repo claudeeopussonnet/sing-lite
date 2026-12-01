@@ -120,3 +120,49 @@ rm "$cron_file"
 repair_scheduled_jobs
 [[ "$(cat "$TEST_TMP/cron.events")" == 'read' && ! -e "$cron_file" ]] || fail 'cron repair installed unrequested jobs'
 printf 'ok - cron repair writes only when jobs change and preserves unrelated entries and service checks\n'
+
+# Verify single-jq batch protocol queries and single-jq atomic DB writes.
+jq() { printf 'jq\n' >>"$TEST_TMP/jq.calls"; command jq "$@"; }
+: >"$TEST_TMP/jq.calls"
+[[ "$(get_installed_protocols)" == $'vless-singbox\nss2022\nvless\nsnell-v5-official' ]] || fail 'batched installed protocols mismatch'
+[[ "$(wc -l <"$TEST_TMP/jq.calls")" == 1 ]] || fail 'get_installed_protocols spawned multiple jq calls'
+: >"$TEST_TMP/jq.calls"
+[[ "$(get_singbox_protocols)" == $'vless-singbox\nss2022' ]] || fail 'batched sing-box protocols mismatch'
+[[ "$(wc -l <"$TEST_TMP/jq.calls")" == 1 ]] || fail 'get_singbox_protocols spawned multiple jq calls'
+: >"$TEST_TMP/jq.calls"
+[[ "$(get_xray_protocols)" == 'vless' ]] || fail 'batched xray protocols mismatch'
+[[ "$(wc -l <"$TEST_TMP/jq.calls")" == 1 ]] || fail 'get_xray_protocols spawned multiple jq calls'
+: >"$TEST_TMP/jq.calls"
+_db_apply '.meta.perf_check = "ok"' || fail '_db_apply single-jq write failed'
+[[ "$(wc -l <"$TEST_TMP/jq.calls")" == 1 ]] || fail '_db_apply ran more than one jq process'
+unset -f jq
+assert_json '.meta.perf_check == "ok" and (.meta.updated | length > 0)' "$DB_FILE"
+printf 'ok - protocol queries and _db_apply execute in a single jq invocation\n'
+
+# Verify Antigravity MIHOYO gradient logo modes (including LC_ALL=C UTF-8 safety) and NO_COLOR fallback.
+for mode in truecolor 256 16 none; do
+    LC_ALL=C SING_COLOR_MODE="$mode" _logo >"$TEST_TMP/logo.out" 2>"$TEST_TMP/logo.$mode"
+    [[ ! -s "$TEST_TMP/logo.out" ]] || fail "logo wrote to stdout in $mode mode"
+    grep -Fq '█' "$TEST_TMP/logo.$mode" || fail "logo missing block glyphs in $mode mode"
+done
+grep -Fq $'\033[38;2;' "$TEST_TMP/logo.truecolor" || fail 'truecolor logo missing 24-bit SGR escapes'
+grep -Fq $'\033[38;5;' "$TEST_TMP/logo.256" || fail '256-color logo missing 256-color SGR escapes'
+if grep -Fq $'\033[' "$TEST_TMP/logo.none"; then fail 'none mode logo emitted ANSI escapes'; fi
+NO_COLOR=1 SING_COLOR_MODE=truecolor _logo 2>"$TEST_TMP/logo.nocolor"
+if grep -Fq $'\033[' "$TEST_TMP/logo.nocolor"; then fail 'NO_COLOR did not suppress ANSI escapes'; fi
+printf 'ok - Antigravity MIHOYO gradient logo renders cleanly across truecolor, 256, 16 and NO_COLOR modes\n'
+
+# Verify startup consistency check skips redundant validation when config is fresh and service is running.
+rm -f "$CFG/paused"
+printf '{"inbounds":[]}\n' >"$CFG/singbox.json"
+touch -d '2026-01-01 00:00:00' "$DB_FILE"
+touch -d '2026-01-01 00:01:00' "$CFG/singbox.json"
+: >"$TEST_TMP/validate.calls"
+validate_singbox_config() { printf 'validate\n' >>"$TEST_TMP/validate.calls"; return 0; }
+svc() { [[ "$*" == 'status sing-singbox' ]]; }
+ensure_singbox_runtime_consistency
+[[ ! -s "$TEST_TMP/validate.calls" ]] || fail 'fresh running sing-box config triggered redundant validation'
+touch -d '2026-01-01 00:02:00' "$DB_FILE"
+ensure_singbox_runtime_consistency
+[[ "$(wc -l <"$TEST_TMP/validate.calls")" == 1 ]] || fail 'stale sing-box config skipped validation'
+printf 'ok - runtime consistency fast-path skips validation for fresh running configs and validates stale ones\n'
