@@ -7,7 +7,8 @@ umask 077
 # 关联数组、大小写转换和动态文件描述符要求 Bash 4.1+。
 if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) )); then
     if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
-        echo "用法: $0 [选项]"
+        echo "用法: $0 [update | 选项]"
+        echo "命令: update"
         echo "选项: --update-dev, --tg-bot-poll, --check-expire, --setup-expire-cron, --help"
         echo "运行功能需要 Bash 4.1 或更高版本。"
         if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
@@ -22,7 +23,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
     exit 1
 fi
 #═══════════════════════════════════════════════════════════════════════════════
-#  sing-lite v1.1.7 [服务端]
+#  sing-lite v1.2.0 [服务端]
 #  官方 sing-box、Xray 与 Surge 原厂 Snell v5/v6。
 #  配置目录 /etc/sing-lite，快捷命令 vless。
 #  适配: Alpine/Debian/Ubuntu/CentOS
@@ -33,7 +34,7 @@ fi
 #  作者地址:https://docs.vaiox.de/
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="1.1.7"
+readonly VERSION="1.2.0"
 readonly AUTHOR="Zyx0rx"
 readonly REPO_URL="https://github.com/claudeeopussonnet/sing-lite"
 readonly SCRIPT_REPO="claudeeopussonnet/sing-lite"
@@ -117,6 +118,42 @@ readonly DB_FILE="$CFG/db.json"
 readonly DB_LOCK_FILE="$CFG/.db.lock"
 DB_LOCK_FD=""
 DB_LOCK_DIR_HELD=false
+
+# 调用者在子 shell 中持有文件描述符，并在退出时清理目录锁。
+_operation_lock_acquire() {
+    local path="$1" directory="${1}.d" owner marker attempt
+    if command -v flock >/dev/null 2>&1; then
+        exec {lock_fd}>>"$path" && flock -x "$lock_fd"
+        return $?
+    fi
+    for ((attempt=0; attempt<200; attempt++)); do
+        if mkdir "$directory" 2>/dev/null; then
+            lock_dir="$directory"
+            : >"$lock_dir/$BASHPID"
+            return $?
+        fi
+        for marker in "$directory"/[0-9]*; do
+            owner="${marker##*/}"
+            [[ "$owner" =~ ^[0-9]+$ ]] || continue
+            if ! kill -0 "$owner" 2>/dev/null && rm -- "$marker" 2>/dev/null; then
+                rmdir -- "$directory" 2>/dev/null || true
+            fi
+        done
+        sleep 0.05
+    done
+    return 1
+}
+
+_operation_lock_cleanup() {
+    if [[ -n "${lock_fd:-}" ]]; then
+        flock -u "$lock_fd" 2>/dev/null || true
+        exec {lock_fd}>&-
+    fi
+    if [[ -n "$lock_dir" ]]; then
+        rm -f -- "$lock_dir/$BASHPID"
+        rmdir -- "$lock_dir"
+    fi
+}
 
 _db_lock_acquire() {
     mkdir -p "$CFG" || return 1
@@ -1371,33 +1408,32 @@ send_expire_warnings() {
 
 # 安装过期检查 cron job (每天 3:00)
 install_expire_check_cron() {
-    local script_path="$0"
-    local cron_cmd="$(build_cron_command "0 3 * * *" "$script_path" "--check-expire --notify" "$CFG/expire.log") # check-expire"
-
-    if crontab -l 2>/dev/null | grep -q "check-expire"; then
+    if _cron_entry_exists check-expire; then
         _info "过期检查 cron 已存在"
         return 0
     fi
 
-    [[ -n "$(get_bash_interpreter)" ]] || { _err "未找到 bash，无法安装过期检查 cron"; return 1; }
+    local script_path cron_cmd
+    script_path=$(_cron_script_path) && cron_cmd=$(_scheduled_job_line check-expire "$script_path") || {
+        _err "无法生成过期检查 cron 命令，请检查管理脚本和 Bash 路径"
+        return 1
+    }
     install_cron_entry "check-expire" "$cron_cmd" && { _ok "已安装过期检查 cron (每天 3:00)"; echo -e "  ${D}日志: $CFG/expire.log${NC}"; } || _err "安装失败"
 }
 
 # 确保过期检查 cron 已安装（设置到期日期时自动调用）
 # 返回: 0=已存在, 1=新安装成功, 2=安装失败
 ensure_expire_check_cron() {
-    local script_path="$(readlink -f "$0" 2>/dev/null || echo "$0")"
-    local cron_cmd="$(build_cron_command "0 3 * * *" "$script_path" "--check-expire --notify" "$CFG/expire.log") # check-expire"
-
     # 如果已存在则跳过
-    if crontab -l 2>/dev/null | grep -q "check-expire"; then
+    if _cron_entry_exists check-expire; then
         echo -e "  ${D}(过期检查定时任务已启用)${NC}"
         return 0
     fi
 
     # 尝试安装
-    if [[ -z "$(get_bash_interpreter)" ]]; then
-        echo -e "  ${Y}提示: 未找到 bash，无法安装过期检查定时任务${NC}"
+    local script_path cron_cmd
+    if ! script_path=$(_cron_script_path) || ! cron_cmd=$(_scheduled_job_line check-expire "$script_path"); then
+        echo -e "  ${Y}提示: 无法生成过期检查定时任务，请检查管理脚本和 Bash 路径${NC}"
         return 2
     fi
 
@@ -1424,17 +1460,38 @@ uninstall_expire_check_cron() {
 # 将单用户配置迁移为多用户格式
 db_migrate_to_multiuser() {
     [[ -f "$DB_FILE" ]] || return 0
-    _db_apply '
+    _db_lock_acquire || return 1
+    local migrated staged now rc=1
+    if ! migrated=$(jq '
         def migrate:
             if has("users") or ((.uuid // .password // .username // "") == "") then .
             else .users=[{name:"default",uuid:(.uuid // .password // .username),enabled:true}] end;
+        . as $original |
         .singbox |= with_entries(
             if .key == "snell-v5" or .key == "snell-v6-singbox" or .key == "ss2022-shadowtls" then . else
                 .value |= (if type == "array" then map(migrate) else migrate end)
             end) |
         .xray = ((.xray // {}) | with_entries(
-            .value |= (if type == "array" then map(migrate) else migrate end)))
-    '
+            .value |= (if type == "array" then map(migrate) else migrate end))) |
+        select(. != $original)
+    ' "$DB_FILE" 2>/dev/null); then
+        _db_lock_release
+        return 1
+    fi
+    if [[ -z "$migrated" ]]; then
+        _db_lock_release
+        return 0
+    fi
+    staged=$(mktemp "${DB_FILE}.migrate.XXXXXX") || { _db_lock_release; return 1; }
+    now=$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || date '+%Y-%m-%dT%H:%M:%S')
+    if jq --arg t "$now" '.meta.updated=$t' <<<"$migrated" >"$staged" &&
+       chmod 600 "$staged" && mv "$staged" "$DB_FILE"; then
+        rc=0
+    else
+        rm -f "$staged"
+    fi
+    _db_lock_release
+    return "$rc"
 }
 
 # 用户变更后重建配置并重载服务
@@ -1832,7 +1889,7 @@ tg_poll_user_bot() {
 
 
 get_bash_interpreter() {
-    local bash_path=""
+    local bash_path="" candidate
     for candidate in "$(command -v bash 2>/dev/null)" /bin/bash /usr/bin/bash /usr/local/bin/bash; do
         [[ -n "$candidate" && -x "$candidate" ]] || continue
         bash_path="$candidate"
@@ -1852,9 +1909,36 @@ build_cron_command() {
         "$schedule" "$env_path" "$bash_path" "$script_path" "$subcommand" "$log_file"
 }
 
+_cron_script_path() {
+    local script_path
+    script_path=$(_system_script_path)
+    if [[ -f "$script_path" && -x "$script_path" ]]; then
+        printf '%s\n' "$script_path"
+    else
+        _current_script_path
+    fi
+}
+
+_scheduled_job_line() {
+    local tag="$1" script_path="$2" command
+    case "$tag" in
+        check-expire)
+            command=$(build_cron_command "0 3 * * *" "$script_path" "--check-expire --notify" "$CFG/expire.log") || return 1 ;;
+        tg-user-bot)
+            command=$(build_cron_command "* * * * *" "$script_path" "--tg-bot-poll" "$CFG/tg-user-bot.log") || return 1 ;;
+        *) return 1 ;;
+    esac
+    printf '%s # %s\n' "$command" "$tag"
+}
+
+_cron_entry_exists() {
+    local current
+    current=$(crontab -l 2>/dev/null) || return 1
+    grep -E '^[[:blank:]]*[^#[:blank:]].*[[:blank:]]+#[[:blank:]]*'"$1"'[[:blank:]]*$' <<<"$current" >/dev/null
+}
 
 tg_user_bot_cron_entry_exists() {
-    command -v crontab >/dev/null 2>&1 && crontab -l 2>/dev/null | grep -q 'tg-user-bot'
+    _cron_entry_exists tg-user-bot
 }
 
 cron_service_is_active() {
@@ -1891,39 +1975,74 @@ ensure_cron_service_running() {
     cron_service_is_active
 }
 
+_edit_scheduled_jobs() (
+    local action="$1" tag="${2:-}" command="${3:-}" current updated="" line job script_path=""
+    local marker='^[[:blank:]]*[^#[:blank:]].*[[:blank:]]+#[[:blank:]]*(sync-traffic|check-expire|tg-user-bot)[[:blank:]]*$'
+    local lock_fd lock_dir=""
+    local -A repaired=()
+    trap '_operation_lock_cleanup' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    _operation_lock_acquire "$CFG/.cron.lock" || { _err "无法锁定定时任务"; return 1; }
+
+    # 保留 crontab 的尾部换行和无关任务，每次最多提交一次。
+    if ! current=$(crontab -l 2>/dev/null && printf '.'); then
+        [[ "$action" == install ]] || return 0
+        current='.'
+    fi
+    current=${current%.}
+    if [[ "$action" == repair ]]; then
+        script_path=$(_cron_script_path) || script_path=""
+    fi
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ $marker ]]; then
+            job="${BASH_REMATCH[1]}"
+            if [[ "$action" == repair ]]; then
+                [[ "$job" != sync-traffic ]] || continue
+                if [[ -n "$script_path" ]]; then
+                    [[ -z "${repaired[$job]:-}" ]] || continue
+                    line=$(_scheduled_job_line "$job" "$script_path") || return 1
+                fi
+                repaired[$job]=true
+            elif [[ "$tag" == "$job" ]]; then
+                [[ -n "$command" ]] || continue
+                line="$command"
+                command=""
+            fi
+        fi
+        updated+="$line"$'\n'
+    done < <(printf '%s' "$current")
+    [[ -z "$command" ]] || updated+="$command"$'\n'
+
+    if [[ "$updated" != "$current" ]] && ! printf '%s' "$updated" | crontab -; then
+        _err "定时任务写入失败"
+        return 1
+    fi
+    if [[ "$action" == repair && "${repaired[tg-user-bot]:-}" == true ]]; then
+        ensure_cron_service_running || { _warn "机器人定时任务已配置，但 cron 服务未运行"; return 1; }
+    fi
+)
+
 install_cron_entry() {
     local tag="$1" cron_cmd="$2"
     command -v crontab >/dev/null 2>&1 || { _err "crontab 不存在，无法写入定时任务"; return 1; }
     [[ -n "$cron_cmd" ]] || { _err "定时任务命令为空"; return 1; }
-
-    local current
-    current=$(crontab -l 2>/dev/null || true)
-    if printf '%s\n' "$current" | grep -q "$tag"; then
-        current=$(printf '%s\n' "$current" | grep -v "$tag")
-    fi
-    printf '%s\n%s\n' "$current" "$cron_cmd" | awk 'NF' | crontab -
+    _edit_scheduled_jobs install "$tag" "$cron_cmd"
 }
 
 remove_cron_entry() {
-    local tag="$1"
     command -v crontab >/dev/null 2>&1 || return 0
-    local current
-    current=$(crontab -l 2>/dev/null || true)
-    printf '%s
-' "$current" | grep -v "$tag" | crontab -
+    _edit_scheduled_jobs remove "$1"
 }
 
 
 setup_tg_user_bot_cron() {
     local silent="${1:-false}"
-    local script_path="/usr/local/bin/sing-lite.sh"
-    [[ -x "$script_path" ]] || script_path=$(readlink -f "$0")
-    local bash_path log_file cron_cmd
-    bash_path=$(get_bash_interpreter)
-    [[ -x "$script_path" ]] || { _err "脚本不存在或不可执行: $script_path"; return 1; }
-    [[ -n "$bash_path" ]] || { _err "未找到 bash，无法启动用户机器人"; return 1; }
-    log_file="$CFG/tg-user-bot.log"
-    cron_cmd="$(build_cron_command "* * * * *" "$script_path" "--tg-bot-poll" "$log_file") # tg-user-bot"
+    local script_path cron_cmd
+    script_path=$(_cron_script_path) && cron_cmd=$(_scheduled_job_line tg-user-bot "$script_path") || {
+        _err "无法生成机器人 cron 命令，请检查管理脚本和 Bash 路径"
+        return 1
+    }
 
     if install_cron_entry "tg-user-bot" "$cron_cmd"; then
         if ! ensure_cron_service_running; then
@@ -1946,12 +2065,8 @@ remove_tg_user_bot_cron() {
 
 # 升级旧预览版后自动重写 cron 命令（补齐 PATH）并修复守护进程。
 repair_scheduled_jobs() {
-    remove_cron_entry "sync-traffic"
-    if tg_user_bot_cron_entry_exists; then setup_tg_user_bot_cron; fi
-    if crontab -l 2>/dev/null | grep -q 'check-expire'; then
-        uninstall_expire_check_cron
-        install_expire_check_cron
-    fi
+    command -v crontab >/dev/null 2>&1 || return 0
+    _edit_scheduled_jobs repair
 }
 
 
@@ -2098,68 +2213,129 @@ _is_real_cert() {
     [[ "$issuer" == *"E1"* ]] || [[ "$issuer" == *"ZeroSSL"* ]] || [[ "$issuer" == *"Buypass"* ]]
 }
 
-# 确保 Nginx HTTPS 监听存在 (真实域名模式，供 Reality dest 回落)
-# 用法: _ensure_nginx_https_for_reality "domain.com"
-_ensure_nginx_https_for_reality() {
-    local domain="$1"
-    local nginx_https_port=8443
-    local nginx_conf=""
+readonly REALITY_NGINX_PORT=8443
 
-    # 确定 nginx 配置文件路径 (Alpine http.d 优先)
-    if [[ -d "/etc/nginx/http.d" ]]; then
-        nginx_conf="/etc/nginx/http.d/sing-reality-https.conf"
-    elif [[ -d "/etc/nginx/sites-available" ]]; then
-        nginx_conf="/etc/nginx/sites-available/sing-reality-https"
-    elif [[ -d "/etc/nginx/conf.d" ]]; then
-        nginx_conf="/etc/nginx/conf.d/sing-reality-https.conf"
+_reality_cert_domain() {
+    local domain=""
+    if [[ -r "$CFG/cert_domain" ]]; then IFS= read -r domain <"$CFG/cert_domain" || true; fi
+    [[ "$domain" =~ ^[A-Za-z0-9.-]+$ ]] && _is_valid_domain_or_ip "$domain" && _is_real_cert || return 1
+    printf '%s\n' "$domain"
+}
+
+_reality_default_sni() {
+    _reality_cert_domain || gen_sni
+}
+
+_reality_default_target() {
+    local sni="$1" domain
+    if domain=$(_reality_cert_domain) && [[ "${domain,,}" == "${sni,,}" ]]; then
+        printf '127.0.0.1:%s\n' "$REALITY_NGINX_PORT"
+    else
+        _fmt_hostport "$sni" 443
+    fi
+}
+
+_reality_nginx_site_path() {
+    if [[ -d /etc/nginx/http.d ]]; then
+        printf '%s\n' /etc/nginx/http.d/sing-reality-https.conf
+    elif [[ -d /etc/nginx/sites-enabled ]]; then
+        printf '%s\n' /etc/nginx/sites-enabled/sing-reality-https
+    elif [[ -d /etc/nginx/conf.d ]]; then
+        printf '%s\n' /etc/nginx/conf.d/sing-reality-https.conf
     else
         return 1
     fi
+}
 
-    # 检查 8443 端口是否已被 nginx 监听
-    if ss -tln 2>/dev/null | grep -q ":${nginx_https_port} "; then
-        # 端口已被占用，检查是否是我们的配置
-        [[ -f "$nginx_conf" ]] && return 0
-    fi
+_reality_nginx_ready() {
+    local domain="$1" http_version
+    http_version=$(curl -sS --noproxy '*' --connect-timeout 1 --max-time 2 --tlsv1.3 --http2 \
+        -o /dev/null -w '%{http_version}' --resolve "$domain:$REALITY_NGINX_PORT:127.0.0.1" \
+        "https://$domain:$REALITY_NGINX_PORT/" 2>/dev/null) && [[ "$http_version" == 2 ]]
+}
 
-    # 确保 nginx 已安装
-    if ! command -v nginx &>/dev/null; then
+# 配置一个可由两个内核共用的本机 TLS 回落站点。
+_ensure_nginx_https_for_reality() (
+    local domain="$1" nginx_conf workspace attempt running=false changed=false
+    local lock_fd lock_dir=""
+    [[ "$domain" =~ ^[A-Za-z0-9.-]+$ ]] && _is_valid_domain_or_ip "$domain" || return 1
+    trap '_operation_lock_cleanup' EXIT
+    _operation_lock_acquire "$CFG/.reality-nginx.lock" || return 1
+    if _reality_nginx_ready "$domain"; then return 0; fi
+    if _subscription_uses_port "$REALITY_NGINX_PORT" ||
+       _system_port_occupied "$REALITY_NGINX_PORT" subscription ||
+       is_internal_port_occupied "$REALITY_NGINX_PORT" subscription >/dev/null; then
+        _err "TCP $REALITY_NGINX_PORT 已被占用，无法创建 REALITY 本机回落"
         return 1
     fi
+    command -v nginx >/dev/null 2>&1 || install_nginx || return 1
+    nginx_conf=$(_reality_nginx_site_path) || return 1
+    if [[ -L "$nginx_conf" ]]; then nginx_conf=$(readlink -f -- "$nginx_conf") || return 1; fi
 
-    # 生成 HTTPS 配置 (供 Reality dest 回落)
-    cat > "$nginx_conf" << EOF
-# Reality 回落后端 (真实域名模式) - 供 Reality dest 使用
-# 此配置由脚本自动生成，请勿手动修改
+    workspace=$(mktemp -d "${nginx_conf%/*}/.sing-reality.XXXXXX") || return 1
+    if ! cat >"$workspace/next" <<EOF
+# sing-lite REALITY 本机回落
 server {
-    listen 127.0.0.1:${nginx_https_port} ssl http2;
-    server_name ${domain};
-
-    ssl_certificate $CFG/certs/server.crt;
-    ssl_certificate_key $CFG/certs/server.key;
+    listen 127.0.0.1:$REALITY_NGINX_PORT ssl http2;
+    server_name $domain;
+    ssl_certificate "$CFG/certs/server.crt";
+    ssl_certificate_key "$CFG/certs/server.key";
     ssl_protocols TLSv1.2 TLSv1.3;
-    ssl_ciphers HIGH:!aNULL:!MD5;
-
     root /var/www/html;
-    index index.html;
-
-    location / {
-        try_files \$uri \$uri/ =404;
-    }
-
+    location / { try_files \$uri \$uri/ =404; }
     server_tokens off;
 }
 EOF
-
-    # 如果是 sites-available 模式，创建软链接
-    if [[ "$nginx_conf" == *"sites-available"* ]]; then
-        ln -sf "$nginx_conf" "/etc/nginx/sites-enabled/sing-reality-https" 2>/dev/null
+    then
+        rm -f -- "$workspace/next"
+        rmdir -- "$workspace"
+        return 1
+    fi
+    if [[ -f "$nginx_conf" ]] && ! cp -p -- "$nginx_conf" "$workspace/previous"; then
+        rm -f -- "$workspace/next" "$workspace/previous"
+        rmdir -- "$workspace"
+        return 1
+    fi
+    if ! mv -f -- "$workspace/next" "$nginx_conf"; then
+        rm -f -- "$workspace/next" "$workspace/previous"
+        rmdir -- "$workspace"
+        return 1
     fi
 
-    # 重载 nginx
-    nginx -t &>/dev/null && nginx -s reload &>/dev/null
-    return 0
-}
+    if svc status nginx >/dev/null 2>&1; then running=true; fi
+    if nginx -t >/dev/null 2>&1; then
+        changed=true
+        if { [[ "$running" == true ]] && nginx -s reload >/dev/null 2>&1; } ||
+           { [[ "$running" == false ]] && svc start nginx; }; then
+            for ((attempt=0; attempt<10; attempt++)); do
+                if _reality_nginx_ready "$domain"; then
+                    rm -f -- "$workspace/previous"
+                    rmdir -- "$workspace"
+                    return 0
+                fi
+                sleep 0.2
+            done
+        fi
+    fi
+
+    if [[ -f "$workspace/previous" ]]; then
+        mv -f -- "$workspace/previous" "$nginx_conf" || {
+            _err "Nginx 回落配置恢复失败，备份保留在 $workspace"; return 1;
+        }
+    else
+        rm -f -- "$nginx_conf" || return 1
+    fi
+    rmdir -- "$workspace"
+    if [[ "$changed" == true ]]; then
+        if [[ "$running" == true ]]; then
+            nginx -s reload >/dev/null 2>&1 || _err 'Nginx 旧配置已恢复，但重新加载失败'
+        elif svc status nginx >/dev/null 2>&1; then
+            svc stop nginx || _err 'Nginx 旧配置已恢复，但新启动的服务停止失败'
+        fi
+    fi
+    _err '无法启动 REALITY 本机 TLS 回落，已恢复 Nginx 配置'
+    return 1
+)
 
 # 检测系统是否支持 IPv6
 _has_ipv6() {
@@ -3029,73 +3205,97 @@ check_domain_dns() {
 # 端口管理
 #═══════════════════════════════════════════════════════════════════════════════
 
-# 检查脚本内部记录的端口占用 (从数据库读取)
-# 返回 0 表示被占用，1 表示未被占用
+# 统一端口检查、写入事务和运行配置的传输层。未知协议按 TCP 和 UDP 处理。
+readonly PORT_TRANSPORTS='
+    def transports($protocol):
+        if (["hy2","hysteria2","tuic"] | index($protocol)) != null then ["udp"]
+        elif (["vless","vless-singbox","vless-xhttp","vless-enc","anytls","naive","snell",
+               "snell-v5","snell-v5-official","snell-v6","snell-v6-singbox",
+               "ss2022-shadowtls","shadowtls","subscription"] | index($protocol)) != null then ["tcp"]
+        else ["tcp","udp"] end;
+    def port_records: if type == "array" then .[] elif type == "object" then . else empty end;
+    def port_conflicts($port; $protocol; $old_core; $old_protocol; $old_port):
+        transports($protocol) as $wanted |
+        ["singbox","snell","xray"][] as $core |
+        (.[$core] // {}) | to_entries[] | .key as $name |
+        select(any(transports($name)[]; . as $transport | $wanted | index($transport) != null)) |
+        .value | port_records | select((.port | tonumber?) == ($port | tonumber)) |
+        select(($core == $old_core and $name == $old_protocol and
+                (.port | tostring) == $old_port) | not) | $name;
+'
+
 is_internal_port_occupied() {
-    local check_port="$1" core proto ports
-    # 单对象和多端口数组都要检查，包括未启动的实例。
-    for core in singbox snell xray; do
-        for proto in $(db_list_protocols "$core"); do
-            ports=$(db_list_ports "$core" "$proto") || return 1
-            if grep -qxF "$check_port" <<<"$ports"; then
-                printf '%s\n' "$proto"
-                return 0
-            fi
-        done
-    done
-
-    return 1
+    local occupied
+    [[ -f "$DB_FILE" ]] || return 1
+    occupied=$(jq -r --arg port "$1" --arg protocol "${2:-}" \
+        "$PORT_TRANSPORTS"'first(port_conflicts($port; $protocol; ""; ""; ""))' "$DB_FILE") || return 1
+    [[ -n "$occupied" ]] && printf '%s
+' "$occupied"
 }
 
-# 优化后的端口生成函数 - 增加端口冲突检测和最大尝试次数
-gen_port() {
-    local port
-    local max_attempts=100  # 最大尝试次数，防止无限循环
-    local attempt=0
-
-    while [[ $attempt -lt $max_attempts ]]; do
-        port=$(shuf -i 10000-60000 -n 1 2>/dev/null || echo $((RANDOM % 50000 + 10000)))
-        # 检查端口是否被占用 (TCP 和 UDP)
-        if ! ss -tuln 2>/dev/null | grep -q ":$port " && ! netstat -tuln 2>/dev/null | grep -q ":$port "; then
-            echo "$port"
-            return 0
-        fi
-        ((attempt++))
-    done
-
-    # 达到最大尝试次数，返回一个随机端口并警告
-    _warn "无法找到空闲端口（尝试 $max_attempts 次），使用随机端口" >&2
-    echo "$port"
-    return 1
-}
-
-# 智能端口推荐
-# 参数: $1=协议类型
-recommend_port() {
-    local protocol="$1" port attempt
-    if [[ "${INSTALL_MODE:-}" == replace && -n "${REPLACE_PORT:-}" ]]; then
-        printf '%s\n' "$REPLACE_PORT"
+_system_port_occupied() {
+    local port="$1" protocol="${2:-}" transports flags listeners
+    _is_valid_port "$port" || return 1
+    port=$((10#$port))
+    transports=$(jq -nr --arg protocol "$protocol" "$PORT_TRANSPORTS"'transports($protocol) | join(" ")') || return 1
+    if [[ "$protocol" != subscription && "$transports" == tcp* ]] && _subscription_uses_port "$port"; then
         return 0
     fi
-    case "$protocol" in
-        anytls|naive)
-            for port in 443 8443 2096; do
-                if ! ss -tuln 2>/dev/null | grep -q ":$port " && ! is_internal_port_occupied "$port" >/dev/null; then
-                    printf '%s\n' "$port"; return 0
-                fi
-            done ;;
+    case "$transports" in
+        tcp) flags=-tln ;;
+        udp) flags=-uln ;;
+        *) flags=-tuln ;;
     esac
+    listeners=$(ss "$flags" 2>/dev/null || netstat "$flags" 2>/dev/null) || return 1
+    awk -v port="$port" '
+        $1 ~ /^(tcp|udp)[46]?$/ { local_addr=($2 ~ /^(LISTEN|UNCONN|ESTAB)$/ ? $5 : $4) }
+        $1 ~ /^(LISTEN|UNCONN|ESTAB)$/ { local_addr=$4 }
+        local_addr ~ (":" port "$") { found=1 }
+        { local_addr="" }
+        END { exit !found }' <<<"$listeners"
+}
+
+_subscription_uses_port() {
+    local sub_uuid sub_port sub_domain sub_https
+    _load_sub_info || return 1
+    ((10#$sub_port == 10#$1))
+}
+
+gen_port() {
+    local protocol="${1:-}" port attempt
     for ((attempt=0; attempt<100; attempt++)); do
-        port=$(gen_port) || return 1
-        if ! is_internal_port_occupied "$port" >/dev/null; then
-            printf '%s\n' "$port"; return 0
+        port=$(shuf -i 10000-60000 -n 1 2>/dev/null || printf '%s
+' "$((RANDOM % 50000 + 10000))")
+        if ! _system_port_occupied "$port" "$protocol" && ! is_internal_port_occupied "$port" "$protocol" >/dev/null; then
+            printf '%s
+' "$port"
+            return 0
         fi
     done
     _err '未找到可用端口'
     return 1
 }
 
-# 交互式端口选择
+recommend_port() {
+    local protocol="$1" port
+    if [[ "${INSTALL_MODE:-}" == replace && -n "${REPLACE_PORT:-}" ]]; then
+        printf '%s
+' "$REPLACE_PORT"
+        return 0
+    fi
+    case "$protocol" in
+        anytls|naive)
+            for port in 443 8443 2096; do
+                if ! _system_port_occupied "$port" "$protocol" && ! is_internal_port_occupied "$port" "$protocol" >/dev/null; then
+                    printf '%s
+' "$port"
+                    return 0
+                fi
+            done ;;
+    esac
+    gen_port "$protocol"
+}
+
 ask_port() {
     local protocol="$1" recommended value occupied
     recommended=$(recommend_port "$protocol") || return 1
@@ -3103,16 +3303,18 @@ ask_port() {
         read -rp "  监听端口 [$recommended]: " value || return 1
         value="${value:-$recommended}"
         if ! _is_valid_port "$value"; then _err '端口必须为 1–65535'; continue; fi
+        value=$((10#$value))
         if [[ "${INSTALL_MODE:-}" != replace || "$value" != "${REPLACE_PORT:-}" ]]; then
-            if occupied=$(is_internal_port_occupied "$value"); then
+            if occupied=$(is_internal_port_occupied "$value" "$protocol"); then
                 _err "端口已被 $occupied 使用"; continue
             fi
-            if ss -tuln 2>/dev/null | grep -q ":$value "; then
+            if _system_port_occupied "$value" "$protocol"; then
                 _err '端口已被系统服务使用'; continue
             fi
         fi
         PORT="$value"
-        printf '%s\n' "$value"
+        printf '%s
+' "$value"
         return 0
     done
 }
@@ -3195,22 +3397,14 @@ handle_existing_protocol() {
 # 参数: $1=port, $2=current_protocol, $3=current_core
 # 返回: 0=未占用, 1=已占用
 check_port_conflict() {
-    local check_port="$1" current_protocol="$2" current_core="$3"
-    local core proto ports
-
-    for core in singbox snell xray; do
-        for proto in $(db_list_protocols "$core"); do
-            [[ "$proto" == "$current_protocol" && "$current_core" == "$core" ]] && continue
-
-            ports=$(db_list_ports "$core" "$proto")
-            if echo "$ports" | grep -q "^${check_port}$"; then
-                echo -e "${RED}错误: 端口 $check_port 已被协议 $proto 占用${NC}"
-                return 1
-            fi
-        done
-    done
-
-    return 0
+    local port="$1" protocol="$2" core="$3" occupied
+    [[ -f "$DB_FILE" ]] || return 0
+    occupied=$(jq -r --arg port "$port" --arg protocol "$protocol" --arg core "$core" \
+        "$PORT_TRANSPORTS"'first(port_conflicts($port; $protocol; $core; $protocol; $port))' "$DB_FILE") || return 1
+    if [[ -n "$occupied" ]]; then
+        _err "端口 $port 已被协议 $occupied 占用"
+        return 1
+    fi
 }
 
 #═══════════════════════════════════════════════════════════════════════════════
@@ -3798,6 +3992,15 @@ gen_vless_link() {
     gen_xray_vless_link "$ip" "$cfg" "$name"
 }
 
+# Xray v26.9.8 起的 REALITY 握手需要客户端提供 ML-KEM key share。
+_xray_reality_mlkem_required() {
+    local version
+    version=$(_get_core_version xray) || return 1
+    [[ "$version" =~ ^([0-9]+\.[0-9]+\.[0-9]+)([-.][A-Za-z0-9.-]+)?$ ]] || return 1
+    version="${BASH_REMATCH[1]}"
+    [[ "$version" == 26.9.8 ]] || _version_gt "$version" 26.9.8
+}
+
 # 仅导出客户端字段；Encryption 的 decryption 和 REALITY 私钥始终留在服务端。
 gen_xray_vless_link() {
     local host="$1" record="$2" remark="${3:-}"
@@ -3805,7 +4008,7 @@ gen_xray_vless_link() {
     [[ -n "$host" ]] || return 1
     [[ -n "$remark" ]] || remark=$(_share_base_name "$(_share_country "$host")" vless "$record") || return 1
     [[ "$host" != *:* ]] || host="[$host]"
-    jq -er --arg host "$host" --arg remark "$remark" '
+    jq -er --arg host "$host" --arg remark "$remark" --argjson mlkem "${4:-false}" '
         (.transport // "raw") as $transport |
         (.security_mode // "reality") as $security |
         (.encryption // "none") as $encryption |
@@ -3819,6 +4022,7 @@ gen_xray_vless_link() {
          (if $tls == "reality" then
              [["sni", (.sni // "")], ["fp", "chrome"],
               ["pbk", (.public_key // "")], ["sid", (.short_id // "")]] +
+             (if $mlkem then [["support-x25519mlkem768", "true"]] else [] end) +
              (if $type == "tcp" then [["flow", "xtls-rprx-vision"]] else [] end)
           else [] end) +
          (if $type == "tcp" and $security == "encryption" and (.flow // "") != "" then
@@ -4003,12 +4207,24 @@ _share_user_card() {
 
 
 # 生成各协议分享链接
+_hy2_surge_obfs() {
+    jq -r '(.obfs_password // "") |
+        if . == "" then empty
+        elif test("[\\x00-\\x1f\\x7f]") then error("Invalid Salamander password")
+        else ", salamander-password=" +
+            (if contains(",") or contains("\"") or contains("\\") or startswith(" ") or endswith(" ")
+             then tojson else . end) end' <<<"$1"
+}
+
 gen_hy2_link() {
-    local ip="$1" port="$2" password="$3" sni="$4" country="${5:-}"
-    local name
+    local ip="$1" port="$2" password="$3" sni="$4" country="${5:-}" obfs="${6:-}"
+    local name query
     name=$(_simple_share_name "$country" hy2 "$port" "$ip") || return 1
-    # 链接始终使用实际端口，端口跳跃需要客户端手动配置
-    printf '%s\n' "hysteria2://${password}@${ip}:${port}?sni=${sni}&insecure=1#$(urlencode "$name")"
+    ip="${ip#[}"; ip="${ip%]}"
+    query="sni=$(urlencode "$sni")&insecure=1"
+    [[ -z "$obfs" ]] || query+="&obfs=salamander&obfs-password=$(urlencode "$obfs")"
+    # 链接使用实际端口，端口跳跃由客户端配置。
+    printf '%s\n' "hysteria2://$(urlencode "$password")@$(_fmt_hostport "$ip" "$port")?$query#$(urlencode "$name")"
 }
 
 
@@ -5063,22 +5279,6 @@ _extract_script_version() {
     grep -m1 '^readonly VERSION=' "$file" 2>/dev/null | cut -d'"' -f2
 }
 
-# 下载脚本到指定路径
-_download_script_to() {
-    local target="$1"
-    local tmp_file
-    tmp_file=$(_fetch_script_tmp 10) || return 1
-    if mv "$tmp_file" "$target" 2>/dev/null; then
-        return 0
-    fi
-    if cp -f "$tmp_file" "$target" 2>/dev/null; then
-        rm -f "$tmp_file"
-        return 0
-    fi
-    rm -f "$tmp_file"
-    return 1
-}
-
 # 获取最新标签版本号（无缓存）
 _get_latest_tag_version() {
     local repo="$1"
@@ -5112,14 +5312,17 @@ _get_latest_script_version() {
 
 # 语义化版本比较（v1 > v2 返回 0）
 _version_gt() {
-    local v1="$1" v2="$2"
+    local v1="$1" v2="$2" i n1 n2
+    local -a v1_arr v2_arr
+    [[ "$v1" =~ ^[0-9]+(\.[0-9]+)*$ && "$v2" =~ ^[0-9]+(\.[0-9]+)*$ ]] || return 1
     [[ "$v1" == "$v2" ]] && return 1
-    local IFS=.
-    local i v1_arr=($v1) v2_arr=($v2)
+    IFS=. read -ra v1_arr <<<"$v1"
+    IFS=. read -ra v2_arr <<<"$v2"
     for ((i=0; i<${#v1_arr[@]} || i<${#v2_arr[@]}; i++)); do
-        local n1=${v1_arr[i]:-0} n2=${v2_arr[i]:-0}
-        ((n1 > n2)) && return 0
-        ((n1 < n2)) && return 1
+        n1=${v1_arr[i]:-0}
+        n2=${v2_arr[i]:-0}
+        ((10#$n1 > 10#$n2)) && return 0
+        ((10#$n1 < 10#$n2)) && return 1
     done
     return 1
 }
@@ -6173,6 +6376,11 @@ _lite_singbox_inbounds() {
     jq -e 'type == "object" and (.port | type == "number" and . == floor and . >= 1 and . <= 65535)' <<<"$cfg" >/dev/null || return 1
     if is_singbox_snell_protocol "$proto"; then
         _validate_singbox_snell_record "$cfg" "$proto" || return 1
+    elif [[ "$proto" == hy2 ]]; then
+        jq -e '.obfs_password == null or (.obfs_password | type == "string" and
+            (length == 0 or test("^[A-Za-z0-9._~!@%+=,-]{4,}$")))' <<<"$cfg" >/dev/null || {
+            _err 'Hysteria2 混淆密码必须至少 4 位且使用受支持的字符'; return 1;
+        }
     elif [[ "$proto" == socks ]]; then
         jq -e '.tls != true and .tls != "true"' <<<"$cfg" >/dev/null || {
             _err "SOCKS5 仅支持明文"; return 1;
@@ -6194,7 +6402,10 @@ _lite_singbox_inbounds() {
         elif $p == "hy2" or $p == "anytls" then
             $base + {type:(if $p == "hy2" then "hysteria2" else "anytls" end),tls:$tls,
                 users:[$users[] | {name:($p+"-"+.name),password:(.uuid // .password)}]} +
-                (if $p == "hy2" then {ignore_client_bandwidth:true} else {} end)
+                (if $p == "hy2" then {ignore_client_bandwidth:true} +
+                    (if ($c.obfs_password // "") != "" then
+                         {obfs:{type:"salamander",password:$c.obfs_password}} else {} end)
+                 else {} end)
         elif $p == "tuic" then
             $base + {type:"tuic",tls:($tls + {alpn:["h3"]}),congestion_control:"bbr",
                 users:[$users[] | {name:($p+"-"+.name),uuid:.uuid,password:(.password // $c.password)}]}
@@ -6722,7 +6933,10 @@ generate_singbox_config() {
     local tmp
     tmp=$(mktemp "${output_file}.tmp.XXXXXX") || return 1
     if ! jq --argjson ibs "$inbounds" '.inbounds = $ibs' <<<"$base_config" >"$tmp" ||
-       ! jq -e '([.inbounds[].listen_port | select(. > 0)] | length) == ([.inbounds[].listen_port | select(. > 0)] | unique | length)' "$tmp" >/dev/null ||
+       ! jq -e "$PORT_TRANSPORTS"'
+           [.inbounds[] | select(.listen_port > 0) |
+              .listen_port as $port | transports(.type)[] | [., $port]] |
+           length == (unique | length)' "$tmp" >/dev/null ||
        ! validate_singbox_config "$tmp" || ! chmod 600 "$tmp" || ! mv "$tmp" "$output_file"; then
         rm -f "$tmp"
         _err "Sing-box 配置校验失败，保留原配置"
@@ -6794,8 +7008,9 @@ _regenerate_singbox_routing_config() {
 
 _wait_for_singbox_ready() {
     local attempt listeners transport port ready
-    listeners=$(jq -r '.inbounds[] | select((.listen_port // 0) > 0) |
-        (if .type == "hysteria2" or .type == "tuic" then "udp" else "tcp" end) + "|" + (.listen_port | tostring)
+    listeners=$(jq -r "$PORT_TRANSPORTS"'
+        .inbounds[] | select((.listen_port // 0) > 0) |
+        .listen_port as $port | transports(.type)[0] + "|" + ($port | tostring)
     ' "$CFG/singbox.json") || return 1
     [[ -n "$listeners" ]] || return 1
     for ((attempt=0; attempt<30; attempt++)); do
@@ -7134,8 +7349,8 @@ gen_xray_encryption() {
 }
 
 configure_xray_vless() {
-    local protocol="$1" port="$2" uuid record keys sni dest encryption=none decryption=none
-    local choice path mode flow="" security=reality transport=raw
+    local protocol="$1" port="$2" uuid record keys sni dest="" encryption=none decryption=none
+    local choice path mode flow="" security=reality transport=raw default_target=""
     uuid=$(gen_uuid) || return 1
     [[ "$protocol" != vless-enc ]] || security=encryption
     [[ "$protocol" != vless-xhttp ]] || transport=xhttp
@@ -7145,9 +7360,10 @@ configure_xray_vless() {
     fi
     if [[ "$security" == reality ]]; then
         keys=$(gen_xray_reality_keys) || return 1
-        sni=$(ask_sni_config "$(gen_sni)") || return 1
-        read -rp "  REALITY 回落目标 [${sni}:443]: " dest || return 1
-        dest="${dest:-$sni:443}"
+        sni=$(ask_sni_config "$(_reality_default_sni)") || return 1
+        default_target=$(_reality_default_target "$sni") || return 1
+        read -rp "  REALITY 回落目标 [$default_target]: " dest || return 1
+        dest="${dest:-$default_target}"
         local target_host target_port
         IFS='|' read -r target_host target_port <<<"$(_parse_hostport "$dest")"
         _is_valid_domain_or_ip "$target_host" && _is_valid_port "$target_port" || { _err '回落目标格式应为 host:port'; return 1; }
@@ -7185,6 +7401,10 @@ configure_xray_vless() {
         case "$mode" in auto|packet-up|stream-up|stream-one) ;; *) _err '无效的 XHTTP 模式'; return 1 ;; esac
         record=$(jq --arg path "$path" --arg mode "$mode" '. + {xhttp_path:$path,xhttp_mode:$mode}' <<<"$record") || return 1
     fi
+    if [[ "$default_target" == "127.0.0.1:$REALITY_NGINX_PORT" && "$dest" == "$default_target" ]]; then
+        [[ "$port" != "$REALITY_NGINX_PORT" ]] || { _err 'REALITY 监听端口与本机回落端口相同'; return 1; }
+        _ensure_nginx_https_for_reality "$sni" || return 1
+    fi
     _apply_xray_config "$record" "${INSTALL_MODE:-add}" "${REPLACE_PORT:-}" "$protocol"
 }
 
@@ -7201,12 +7421,19 @@ gen_singbox_reality_keys() {
 
 gen_vless_singbox_server_config() {
     local uuid="$1" port="$2" privkey="$3" pubkey="$4" sid="$5" sni="$6"
-    local config
+    local config target
     mkdir -p "$CFG"
     config=$(_lite_build_config uuid "$uuid" port "$port" private_key "$privkey" \
         public_key "$pubkey" sni "$sni" security_mode "reality" |
         jq --arg sid "$sid" '.short_id=$sid') || return 1
-    _apply_singbox_vless_config "$config"
+    target=$(_reality_default_target "$sni") || return 1
+    if [[ "$target" == "127.0.0.1:$REALITY_NGINX_PORT" ]]; then
+        [[ "$port" != "$REALITY_NGINX_PORT" ]] || { _err 'REALITY 监听端口与本机回落端口相同'; return 1; }
+        _ensure_nginx_https_for_reality "$sni" || return 1
+        config=$(jq --argjson port "$REALITY_NGINX_PORT" \
+            '. + {reality_server:"127.0.0.1",reality_port:$port}' <<<"$config") || return 1
+    fi
+    _apply_singbox_vless_config "$config" "${INSTALL_MODE:-add}" "${REPLACE_PORT:-}" vless-singbox
 }
 
 # VLESS+Encryption (纯 TCP，无 Reality) 服务端配置
@@ -7217,6 +7444,11 @@ gen_vless_singbox_server_config() {
 gen_hy2_server_config() {
     local password="$1" port="$2" sni="${3:-bing.com}"
     local hop_enable="${4:-0}" hop_start="${5:-20000}" hop_end="${6:-50000}"
+    local obfs="${7:-}" record
+    if [[ -n "$obfs" ]] && { ! _is_safe_credential "$obfs" || ((${#obfs} < 4)); }; then
+        _err 'Hysteria2 混淆密码必须至少 4 位且使用受支持的字符'
+        return 1
+    fi
     mkdir -p "$CFG"
 
     # 生成自签证书（Sing-box 使用）
@@ -7254,12 +7486,12 @@ gen_hy2_server_config() {
     fi
 
     # 写入数据库（Sing-box 从数据库读取配置生成 singbox.json）
-    _lite_apply_protocol "hy2" "$(_lite_build_config \
-        password "$password" port "$port" sni "$sni" \
-        hop_enable "$hop_enable" hop_start "$hop_start" hop_end "$hop_end")" || return 1
-    # 保存 join 信息
-    local extra_lines=()
-    [[ "$hop_enable" == "1" ]] && extra_lines=("" "# 端口跳跃已启用" "# 客户端请手动将端口改为: ${hop_start}-${hop_end}")
+    record=$(_lite_build_config password "$password" port "$port" sni "$sni" \
+        hop_enable "$hop_enable" hop_start "$hop_start" hop_end "$hop_end") || return 1
+    if [[ -n "$obfs" ]]; then
+        record=$(jq --arg obfs "$obfs" '.obfs_password=$obfs' <<<"$record") || return 1
+    fi
+    _lite_apply_protocol hy2 "$record" || return 1
 
     echo "server" > "$CFG/role"
 }
@@ -7535,7 +7767,12 @@ regenerate_singbox_protocol_join_info() {
             host="$ip"; [[ "$label" != V6 ]] || host="[$ip]"
             case "$protocol" in
                 vless-singbox) data="REALITY|$host|$port|$uuid|$public|$sid|$sni"; link=$(gen_vless_link "$host" "$port" "$uuid" "$public" "$sid" "$sni" "$country") ;;
-                hy2) data="HY2|$host|$port|$password|$sni"; link=$(gen_hy2_link "$host" "$port" "$password" "$sni" "$country") ;;
+                hy2)
+                    data="HY2|$host|$port|$password|$sni"
+                    local obfs
+                    obfs=$(jq -r '.obfs_password // empty' <<<"$record") || return 1
+                    [[ -z "$obfs" ]] || data+="|$obfs"
+                    link=$(gen_hy2_link "$host" "$port" "$password" "$sni" "$country" "$obfs") ;;
                 tuic) data="TUIC|$host|$port|$uuid|$password|$sni"; link=$(gen_tuic_link "$host" "$port" "$uuid" "$password" "$sni" "$country") ;;
                 anytls) data="ANYTLS|$host|$port|$password|$sni"; link=$(gen_anytls_link "$host" "$port" "$password" "$sni" "$country") ;;
                 naive) data="NAIVE|$sni|$port|$username|$password"; link=$(gen_naive_link "$sni" "$port" "$username" "$password" "$country") ;;
@@ -7630,11 +7867,9 @@ _apply_official_snell_record_locked() {
     version=$(jq -r '.version' <<<"$record"); mode=$(jq -r '.mode // "default"' <<<"$record")
     dns=$(jq -r '.dns // ""' <<<"$record"); dns_pref=$(jq -r '.dns_ip_preference // "default"' <<<"$record")
     tfo=$(jq -r '.tfo // "true"' <<<"$record")
-    if jq --arg p "$protocol" --argjson record "$record" '
-        def records: if type == "array" then .[] elif type == "object" then . else empty end;
-        if ([to_entries[] | select(.key == "singbox" or .key == "snell" or .key == "xray") |
-            .key as $core | .value | to_entries[] | select($core != "snell" or .key != $p) |
-            .value | records | select(.port == $record.port)] | length) > 0
+    if jq --arg p "$protocol" --argjson record "$record" "$PORT_TRANSPORTS"'
+        (.snell[$p].port // "" | tostring) as $old |
+        if any(port_conflicts($record.port; $p; "snell"; $p; $old); true)
         then error("duplicate port") else .snell[$p] = $record end
     ' "$DB_FILE" >"$snapshot/next-db.json" &&
        chmod 600 "$snapshot/next-db.json" "$candidate" &&
@@ -7885,18 +8120,16 @@ _apply_singbox_vless_config_locked() {
     svc status sing-singbox >/dev/null 2>&1 && touch "$snapshot/running"
     svc enabled sing-singbox >/dev/null 2>&1 && touch "$snapshot/enabled"
     local operation=start
-    if jq --arg protocol "$protocol" --arg action "$action" --arg old "$old_port" --argjson record "$record" '
-        def records: if type == "array" then .[] elif type == "object" then . else empty end;
+    if jq --arg protocol "$protocol" --arg action "$action" --arg old "$old_port" --argjson record "$record" "$PORT_TRANSPORTS"'
+        def records: port_records;
         (.singbox[$protocol] // [] | [records]) as $current |
         if ($action != "add" and $old != "all" and
             ([$current[] | select((.port | tostring) == $old)] | length) != 1) or
            ($action == "remove" and ($current | length) == 0)
         then error("target missing")
         elif $action != "remove" and
-              ([to_entries[] | select(.key == "singbox" or .key == "snell" or .key == "xray") |
-               .key as $core | .value | to_entries[] | .key as $proto | .value | records |
-               select(.port == $record.port) |
-               select(($action == "replace" and $core == "singbox" and $proto == $protocol and (.port | tostring) == $old) | not)] | length) > 0
+              any(port_conflicts($record.port; $protocol; "singbox"; $protocol;
+                  (if $action == "replace" then $old else "" end)); true)
         then error("duplicate port")
         else
             (if $action == "add" then $current + [$record]
@@ -8410,6 +8643,8 @@ regenerate_xray_protocol_join_info() {
     [[ -n "$_SHARE_CATALOG" ]] || _SHARE_CATALOG=$(_build_share_catalog) || return 1
     local protocol="$1" records record output tmp aggregate join addresses ipv4 ipv6 host label link code prefix remark port
     case "$protocol" in vless|vless-xhttp|vless-enc) ;; *) return 1 ;; esac
+    local mlkem=false
+    if [[ "$protocol" != vless-enc ]] && _xray_reality_mlkem_required; then mlkem=true; fi
     output="$CFG/$protocol.join"
     records=$(jq -c --arg p "$protocol" '
         (.xray[$p] // []) | (if type == "array" then .[] elif type == "object" then . else error("Invalid Xray records") end) |
@@ -8430,7 +8665,7 @@ regenerate_xray_protocol_join_info() {
         for label in V4 V6; do
             host="$ipv4"; [[ "$label" != V6 ]] || host="$ipv6"
             [[ -n "$host" ]] || continue
-            link=$(gen_xray_vless_link "$host" "$record" "$remark") &&
+            link=$(gen_xray_vless_link "$host" "$record" "$remark" "$mlkem") &&
                 code=$(printf '%s' "$link" | base64 -w 0) &&
                 printf '# %s PORT=%s\nJOIN_%s=%s\n%s_%s=%s\n' "$protocol" "$port" \
                     "$label" "$code" "$prefix" "$label" "$link" >>"$tmp" || { rm -f "$tmp"; return 1; }
@@ -8557,7 +8792,7 @@ _apply_xray_config_locked() {
     if svc enabled sing-xray >/dev/null 2>&1; then
         touch "$snapshot/enabled" || { rm -rf "$snapshot"; return 1; }
     fi
-    if ! jq --arg protocol "$protocol" --arg action "$action" --arg old "$old_port" --argjson record "$record" '
+    if ! jq --arg protocol "$protocol" --arg action "$action" --arg old "$old_port" --argjson record "$record" "$PORT_TRANSPORTS"'
         def records: if type == "array" then .[] elif type == "object" then . else empty end;
         def accounts:
             if has("users") then . else .users=[{name:"default",uuid:.uuid,enabled:true}] end;
@@ -8584,11 +8819,8 @@ _apply_xray_config_locked() {
                ($action == "remove" and ($current | length) == 0)
             then error("Xray target missing")
             elif $action != "remove" and
-                ([to_entries[] | select(.key == "singbox" or .key == "snell" or .key == "xray") |
-                    .key as $core | .value | to_entries[] | .key as $proto | .value | records |
-                    select((.port | tostring) == ($record.port | tostring)) |
-                    select(($action == "replace" and $core == "xray" and $proto == $protocol and
-                        (.port | tostring) == $old) | not)] | length) > 0
+                any(port_conflicts($record.port; $protocol; "xray"; $protocol;
+                    (if $action == "replace" then $old else "" end)); true)
             then error("duplicate port")
             else
                 (if $action == "add" then $current + [$record]
@@ -9445,39 +9677,36 @@ stop_services() {
     cleanup_hy2_nat_rules
     ((failures == 0))
 }
-_auto_update_system_script() {
-    local system_script="/usr/local/bin/sing-lite.sh"
-    local current_script="$0"
+_sync_system_script() (
+    local source="$1" system_script="$2" target version installed_version staged=""
+    local lock_fd lock_dir=""
+    [[ -n "$source" && ! "$source" -ef "$system_script" ]] || return 0
+    trap 'rm -f -- "$staged"; _operation_lock_cleanup' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    _operation_lock_acquire "${system_script}.lock" || return 1
+    target=$(readlink -f -- "$system_script") || return 1
+    [[ ! -e "$target" || -f "$target" ]] || return 1
+    [[ ! "$source" -ef "$target" ]] || return 0
 
-    # 获取当前脚本的绝对路径
-    local real_path=""
-    if [[ "$current_script" == /* ]]; then
-        real_path="$current_script"
-    elif [[ "$current_script" != "bash" && "$current_script" != "-bash" && -f "$current_script" ]]; then
-        real_path="$(cd "$(dirname "$current_script")" 2>/dev/null && pwd)/$(basename "$current_script")"
+    version=$(_extract_script_version "$source") || return 1
+    [[ -n "$version" ]] || return 1
+    if [[ -f "$target" ]]; then
+        installed_version=$(_extract_script_version "$target") || return 0
+        _version_gt "$version" "$installed_version" || return 0
     fi
+    staged=$(_stage_script_update "$source" "$target") && mv -f -- "$staged" "$target" || return 1
+    _ok "系统脚本已同步更新 (v$version)"
+    return 0
+)
 
-    # 如果当前脚本不是系统脚本，检查是否需要更新
-    if [[ -n "$real_path" && -f "$real_path" && "$real_path" != "$system_script" ]]; then
-        local need_update=false
-
-        if [[ ! -f "$system_script" ]]; then
-            need_update=true
-        else
-            # 用 md5 校验文件内容是否不同
-            local cur_md5 sys_md5
-            cur_md5=$(md5sum "$real_path" 2>/dev/null | cut -d' ' -f1)
-            sys_md5=$(md5sum "$system_script" 2>/dev/null | cut -d' ' -f1)
-            [[ "$cur_md5" != "$sys_md5" ]] && need_update=true
-        fi
-
-        if [[ "$need_update" == "true" ]]; then
-            if ! install -m 755 "$real_path" "$system_script" 2>/dev/null; then
-                _warn "系统脚本同步失败，保留现有快捷命令"
-                return 1
-            fi
-            _ok "系统脚本已同步更新 (v$VERSION)"
-        fi
+_auto_update_system_script() {
+    local system_script source
+    system_script=$(_system_script_path)
+    source=$(_current_script_path) || source=""
+    if ! _sync_system_script "$source" "$system_script"; then
+        _warn "系统脚本同步失败，保留现有快捷命令"
+        return 1
     fi
     [[ ! -f "$system_script" ]] || _sync_shortcut_links "$system_script"
 }
@@ -9493,60 +9722,30 @@ _remove_legacy_shortcut_links() {
 }
 
 _sync_shortcut_links() {
-    local system_script="$1"
-    ln -sf "$system_script" /usr/local/bin/vless 2>/dev/null || return 1
-    ln -sf "$system_script" /usr/bin/vless 2>/dev/null || return 1
+    local system_script="$1" shortcut
+    for shortcut in /usr/local/bin/vless /usr/bin/vless; do
+        [[ -L "$shortcut" && "$(readlink "$shortcut")" == "$system_script" ]] && continue
+        ln -sf "$system_script" "$shortcut" 2>/dev/null || return 1
+    done
     _remove_legacy_shortcut_links "$system_script" || return 1
     hash -r 2>/dev/null
 }
 
-create_shortcut() {
-    local system_script="/usr/local/bin/sing-lite.sh"
-    local current_script="$0"
-
-    # 获取当前脚本的绝对路径（解析软链接）
-    local real_path
-    if [[ "$current_script" == /* ]]; then
-        # 解析软链接获取真实路径
-        real_path=$(readlink -f "$current_script" 2>/dev/null || echo "$current_script")
-    elif [[ "$current_script" == "bash" || "$current_script" == "-bash" ]]; then
-        # 从标准输入运行时没有可复制的本地脚本路径。
-        real_path=""
-    else
-        real_path="$(cd "$(dirname "$current_script")" 2>/dev/null && pwd)/$(basename "$current_script")"
-        # 解析软链接
-        real_path=$(readlink -f "$real_path" 2>/dev/null || echo "$real_path")
+create_shortcut() (
+    local system_script source download=""
+    system_script=$(_system_script_path)
+    source=$(_current_script_path) || source=""
+    if [[ -z "$source" && ! -f "$system_script" ]]; then
+        download=$(_fetch_script_tmp 10) || { _warn "无法下载脚本到系统目录"; return 1; }
+        trap 'rm -f -- "$download"' EXIT
+        source="$download"
     fi
-
-    # 如果系统目录没有脚本，需要创建
-    if [[ ! -f "$system_script" ]]; then
-        if [[ -n "$real_path" && -f "$real_path" ]]; then
-            # 从当前脚本复制（不删除原文件）
-            install -m 755 "$real_path" "$system_script" || {
-                _err "无法安装系统脚本"
-                return 1
-            }
-        else
-            # 内存运行模式，从网络下载
-            if ! _download_script_to "$system_script"; then
-                _warn "无法下载脚本到系统目录"
-                return 1
-            fi
-        fi
-    elif [[ -n "$real_path" && -f "$real_path" && "$real_path" != "$system_script" ]]; then
-        # 系统目录已有脚本，用当前脚本更新（不删除原文件）
-        install -m 755 "$real_path" "$system_script" || {
-            _err "无法更新系统脚本"
-            return 1
-        }
-    fi
-
-    chmod 755 "$system_script" 2>/dev/null || return 1
+    _sync_system_script "$source" "$system_script" || { _err "无法写入系统脚本"; return 1; }
+    [[ -x "$system_script" ]] || chmod 755 "$system_script" 2>/dev/null || return 1
 
     _sync_shortcut_links "$system_script" || return 1
-
     _ok "快捷命令已创建: vless"
-}
+)
 
 remove_shortcut() {
     _remove_legacy_shortcut_links /usr/local/bin/sing-lite.sh || return 1
@@ -13075,37 +13274,7 @@ parse_proxy_link() {
                 '{name:$name,type:"trojan",server:$host,port:$port,password:$password,sni:$sni,network:$net,path:$path,host:$hostheader,serviceName:$service}' )
             ;;
         hy2://*|hysteria2://*)
-            # Hysteria2 格式: hy2://password@host:port?params#name
-            local content="${link#hy2://}"
-            content="${content#hysteria2://}"
-            local name="" password="" host="" port=""
-
-            [[ "$content" == *"#"* ]] && { name=$(urldecode "$(echo "$content" | sed 's/.*#//')"); content="${content%%#*}"; }
-            password="${content%%@*}"
-            local hostpart="${content#*@}"
-            hostpart="${hostpart%%\?*}"
-
-            # 解析 host:port（支持 IPv6）
-            local parsed=$(_parse_hostport "$hostpart")
-            host="${parsed%%|*}"
-            port="${parsed##*|}"
-
-            # 确保 port 是纯数字
-            port=$(echo "$port" | tr -d '"' | tr -d ' ')
-            [[ ! "$port" =~ ^[0-9]+$ ]] && return 1
-
-            local params=""
-            [[ "$content" == *"?"* ]] && params="${content#*\?}"
-            local sni=$(_get_query_param "$params" "sni")
-            [[ -z "$sni" ]] && sni="$host"
-            local insecure=$(_get_query_param "$params" "insecure")
-            [[ -z "$insecure" ]] && insecure="0"
-
-            [[ -z "$name" ]] && name="HY2-${host##*.}"
-            [[ -n "$host" && -n "$port" && -n "$password" ]] && result=$(jq -nc \
-                --arg name "$name" --arg host "$host" --argjson port "$port" \
-                --arg password "$password" --arg sni "$sni" --arg insecure "$insecure" \
-                '{name:$name,type:"hysteria2",server:$host,port:$port,password:$password,sni:$sni,insecure:$insecure}')
+            result=$(parse_hy2_link "$link") || return 1
             ;;
     esac
 
@@ -13295,15 +13464,13 @@ gen_singbox_chain_outbound() {
                  else {} end)' <<< "$node"
             ;;
         hysteria2)
-            local password=$(echo "$node" | jq -r '.password')
-            local sni=$(echo "$node" | jq -r '.sni // ""')
-            local insecure=$(echo "$node" | jq -r '.insecure // "0"')
-            [[ -z "$sni" ]] && sni="$server"
-
-            local base=$(jq -n --arg tag "$tag" --arg server "$server" --argjson port "$port" --arg password "$password" --arg sni "$sni" --arg ds "$domain_strategy" \
-                '{tag:$tag,type:"hysteria2",server:$server,server_port:$port,password:$password,tls:{enabled:true,server_name:$sni},domain_strategy:$ds}')
-            [[ "$insecure" == "1" ]] && base=$(echo "$base" | jq '.tls.insecure=true')
-            echo "$base"
+            jq --arg tag "$tag" --arg ds "$domain_strategy" '
+                ({tag:$tag,type:"hysteria2",server:.server,server_port:.port,password:.password,
+                  tls:{enabled:true,server_name:(if (.sni // "") == "" then .server else .sni end)},
+                  domain_strategy:$ds} *
+                 (if .insecure == "1" then {tls:{insecure:true}} else {} end)) +
+                (if (.obfs_password // "") != "" then {obfs:{type:"salamander",password:.obfs_password}} else {} end)
+            ' <<<"$node"
             ;;
         naive)
             # NaiveProxy (HTTP/2 代理)
@@ -14706,19 +14873,38 @@ manage_protocol_services() {
     done
 }
 
+# 每行包含一个已安装协议及其端口列表，顺序沿用协议注册表。
+_protocol_overview_rows() {
+    [[ -f "$DB_FILE" ]] || return 0
+    jq -r --arg singbox "$SINGBOX_PROTOCOLS" --arg xray "$XRAY_PROTOCOLS" --arg snell "$STANDALONE_PROTOCOLS" '
+        def rows($core; $protocols):
+            ($protocols | split(" ")[]) as $protocol |
+            .[$core][$protocol] as $config |
+            select($config != null and $config != false and $config != "") |
+            [$protocol,
+                ([$config | if type == "array" then .[] else . end | objects | .port // empty] | join(","))]
+            | @tsv;
+        rows("singbox"; $singbox), rows("xray"; $xray), rows("snell"; $snell)
+    ' "$DB_FILE" 2>/dev/null
+}
+
 # 简洁的协议概览（用于服务管理页面）
 show_protocols_overview() {
-    local protocol core ports index=0 accent
-    for protocol in $(get_installed_protocols); do
-        core=$(protocol_db_core "$protocol") || continue
-        ports=$(db_protocol_configs "$core" "$protocol" | jq -r '.port // empty' | paste -sd ',' -)
+    local rows protocol ports index=0 accent
+    if (($#)); then
+        rows="$1"
+    else
+        rows=$(_protocol_overview_rows) || return 1
+    fi
+    while IFS=$'\t' read -r protocol ports; do
+        [[ -n "$protocol" ]] || continue
         index=$((index+1))
         accent='\e[1;96m'
         ((index % 2 != 0)) || accent='\e[1;95m'
         printf '  %b[%02d]%b  %b%s%b  %b│ 端口%b %b%s%b\n' \
             "$accent" "$index" "$NC" '\e[1;97m' "$(get_protocol_name "$protocol")" "$NC" \
             "$D" "$NC" '\e[1;93m' "${ports:-—}" "$NC"
-    done
+    done <<<"$rows"
 }
 
 show_services_status() {
@@ -15047,7 +15233,7 @@ do_install_server() {
         vless-singbox)
             uuid=$(gen_uuid); sid=$(gen_sid)
             keys=$(gen_singbox_reality_keys) || return 1
-            sni=$(ask_sni_config "$(gen_sni)") || return 1
+            sni=$(ask_sni_config "$(_reality_default_sni)") || return 1
             gen_vless_singbox_server_config "$uuid" "$port" "$(jq -r '.private_key' <<<"$keys")" "$(jq -r '.public_key' <<<"$keys")" "$sid" "$sni" || return 1
             ;;
         ss2022|ss2022-shadowtls)
@@ -15087,7 +15273,16 @@ do_install_server() {
             password=$(ask_password 16 "协议密码") || return 1
             sni=$(ask_sni_config www.bing.com) || return 1
             if [[ "$protocol" == hy2 ]]; then
-                gen_hy2_server_config "$password" "$port" "$sni" || return 1
+                local obfs="" enable_obfs
+                read -rp '  启用 Salamander 混淆？启用后普通 HTTPS 客户端无法访问该 UDP 端口 [y/N]: ' enable_obfs || return 1
+                if [[ "$enable_obfs" =~ ^[yY]$ ]]; then
+                    while true; do
+                        obfs=$(ask_password 24 "Salamander 混淆密码（至少 4 位）") || return 1
+                        ((${#obfs} >= 4)) && break
+                        _err '混淆密码至少 4 位'
+                    done
+                fi
+                gen_hy2_server_config "$password" "$port" "$sni" 0 20000 50000 "$obfs" || return 1
             else
                 uuid=$(gen_uuid)
                 gen_tuic_server_config "$uuid" "$password" "$port" "$sni" || return 1
@@ -15151,23 +15346,29 @@ do_install_server() {
 
 
 show_status() {
-    local installed protocol service running=0 total=0 status status_color
+    local rows protocol service running=0 total=0 status status_color paused=false
+    local -A service_running=()
     _INSTALLED_CACHE=''
-    [[ -f "$DB_FILE" ]] || { printf '  %b状态%b  %b○ 未安装%b\n' "$D" "$NC" "$D" "$NC"; return; }
-    installed=$(get_installed_protocols)
-    [[ -n "$installed" ]] || { printf '  %b状态%b  %b○ 未安装%b\n' "$D" "$NC" "$D" "$NC"; return; }
-    _INSTALLED_CACHE="$installed"
-    for protocol in $installed; do
+    rows=$(_protocol_overview_rows) || rows=""
+    [[ -n "$rows" ]] || { printf '  %b状态%b  %b○ 未安装%b\n' "$D" "$NC" "$D" "$NC"; return; }
+    is_paused && paused=true
+    while IFS=$'\t' read -r protocol _; do
+        _INSTALLED_CACHE+="${_INSTALLED_CACHE:+$'\n'}$protocol"
         total=$((total+1))
+        [[ "$paused" == false ]] || continue
         service="${PROTO_SVC[$protocol]}"
-        svc status "$service" >/dev/null 2>&1 && running=$((running+1))
-    done
-    if is_paused; then status='○ 已暂停'; status_color='\e[1;93m'
+        if [[ -z "${service_running[$service]:-}" ]]; then
+            service_running[$service]=0
+            if svc status "$service" >/dev/null 2>&1; then service_running[$service]=1; fi
+        fi
+        running=$((running + service_running[$service]))
+    done <<<"$rows"
+    if [[ "$paused" == true ]]; then status='○ 已暂停'; status_color='\e[1;93m'
     elif ((running == total)); then status='● 运行中'; status_color='\e[1;92m'
     elif ((running > 0)); then status="◐ 部分运行 ($running/$total)"; status_color='\e[1;93m'
     else status='○ 已停止'; status_color='\e[1;91m'; fi
     printf '  %b状态%b  %b%s%b\n\n' "$D" "$NC" "$status_color" "$status" "$NC"
-    show_protocols_overview
+    show_protocols_overview "$rows"
     if access_restriction_enabled; then printf '  %b访问限制%b  %b已启用%b\n' "$D" "$NC" "$C" "$NC"; fi
 }
 install_nginx() {
@@ -15222,7 +15423,7 @@ parse_vless_link() {
 
     # 解析参数
     local security=none type=tcp sni="" pbk="" sid="" flow="" path="/" host="" fp="" encryption=none
-    local mode=auto extra="" download=""
+    local mode=auto extra="" download="" mlkem=""
     local param
     local -a vless_params=()
     IFS='&' read -ra vless_params <<< "$params"
@@ -15244,6 +15445,7 @@ parse_vless_link() {
             mode) mode="$value" ;;
             extra) extra="$value" ;;
             downloadSettings) download="$value" ;;
+            support-x25519mlkem768) mlkem="$value" ;;
             headerType) ;; # 忽略
         esac
     done
@@ -15276,8 +15478,10 @@ parse_vless_link() {
         --arg host "$host" \
         --arg fingerprint "${fp:-chrome}" \
         --arg encryption "$encryption" \
-        --arg mode "$mode" --arg extra "$extra" --arg download "$download" \
-        '{type:$type,name:$name,server:$server,port:$port,uuid:$uuid,security:$security,transport:$transport,sni:$sni,publicKey:$publicKey,shortId:$shortId,flow:$flow,path:$path,host:$host,fingerprint:$fingerprint,encryption:$encryption,mode:$mode,extra:$extra,downloadSettings:(if $download == "" then null else $download end)}'
+        --arg mode "$mode" --arg extra "$extra" --arg download "$download" --arg mlkem "$mlkem" \
+        '{type:$type,name:$name,server:$server,port:$port,uuid:$uuid,security:$security,transport:$transport,sni:$sni,publicKey:$publicKey,shortId:$shortId,flow:$flow,path:$path,host:$host,fingerprint:$fingerprint,encryption:$encryption,mode:$mode,extra:$extra,downloadSettings:(if $download == "" then null else $download end)} +
+         (if $security == "reality" and $publicKey != "" and ($mlkem == "true" or $mlkem == "false")
+          then {"support-x25519mlkem768":($mlkem == "true")} else {} end)'
 }
 
 # 解析 vmess:// 链接
@@ -15438,13 +15642,15 @@ parse_ss_link() {
 parse_hy2_link() {
     local link="$1"
     # hysteria2://password@server:port?params#name
+    [[ "$link" == *@* ]] || return 1
     local content="${link#hysteria2://}"
     content="${content#hy2://}"
-    local name="${content##*#}"
-    name=$(printf '%b' "${name//%/\\x}")  # URL 解码
+    local name=""
+    [[ "$content" != *#* ]] || name=$(urldecode "${content##*#}")
     content="${content%%#*}"
 
-    local password="${content%%@*}"
+    local password
+    password=$(urldecode "${content%%@*}")
     content="${content#*@}"
 
     local server_port="${content%%\?*}"
@@ -15453,14 +15659,18 @@ parse_hy2_link() {
     local server="${parsed%%|*}"
     local port="${parsed##*|}"
 
-    local params="${content#*\?}"
-    local sni="" insecure="1"
+    local params=""
+    [[ "$content" != *\?* ]] || params="${content#*\?}"
+    local sni="" insecure="0" obfs_type="" obfs="" param
+    local -a PARAMS=()
     IFS='&' read -ra PARAMS <<< "$params"
     for param in "${PARAMS[@]}"; do
         local key="${param%%=*}"
         local value="${param#*=}"
         case "$key" in
-            sni) sni="$value" ;;
+            sni) sni=$(urldecode "$value") ;;
+            obfs) obfs_type="$value" ;;
+            obfs-password) obfs=$(urldecode "$value") ;;
             insecure) insecure="$value" ;;
         esac
     done
@@ -15472,6 +15682,9 @@ parse_hy2_link() {
         return 1
     fi
 
+    [[ -z "$obfs_type" || ( "$obfs_type" == salamander && -n "$obfs" ) ]] || return 1
+    [[ -n "$password" ]] && _is_valid_domain_or_ip "$server" && _is_valid_port "$port" || return 1
+    [[ -n "$name" ]] || name="HY2-$server"
     # 使用 jq 生成 JSON
     jq -nc \
         --arg type "hysteria2" \
@@ -15479,8 +15692,9 @@ parse_hy2_link() {
         --arg server "$server" \
         --argjson port "$port" \
         --arg password "$password" \
-        --arg sni "$sni" \
-        '{type:$type,name:$name,server:$server,port:$port,password:$password,sni:$sni}'
+        --arg sni "$sni" --arg insecure "$insecure" --arg obfs "$obfs" --arg obfs_type "$obfs_type" \
+        '{type:$type,name:$name,server:$server,port:$port,password:$password,sni:$sni,insecure:$insecure} +
+         (if $obfs_type == "salamander" then {obfs_password:$obfs} else {} end)'
 }
 
 # 解析 anytls:// 链接
@@ -15809,6 +16023,9 @@ external_link_to_clash() {
             local path=$(echo "$json" | jq -r '.path')
 
             if [[ "$security" == "reality" ]]; then
+                local mlkem_line
+                mlkem_line=$(jq -r 'if has("support-x25519mlkem768")
+                    then "      support-x25519mlkem768: " + (."support-x25519mlkem768" | tostring) else empty end' <<<"$json")
                 cat << EOF
   - name: "$name"
     type: vless
@@ -15822,7 +16039,7 @@ external_link_to_clash() {
     servername: $sni
     reality-opts:
       public-key: $pbk
-      short-id: $sid
+      short-id: $sid${mlkem_line:+$'\n'$mlkem_line}
     client-fingerprint: chrome
 EOF
             elif [[ "$transport" == "ws" ]]; then
@@ -15917,7 +16134,10 @@ EOF
         hysteria2)
             local password=$(echo "$json" | jq -r '.password')
             local sni=$(echo "$json" | jq -r '.sni')
+            local obfs
+            obfs=$(jq -r '.obfs_password // empty | tojson' <<<"$json") || return 1
             cat << EOF
+            if [[ -n "$obfs" ]]; then printf '    obfs: salamander\n    obfs-password: %s\n' "$obfs"; fi
   - name: "$name"
     type: hysteria2
     server: "$server"
@@ -15926,6 +16146,7 @@ EOF
     sni: $sni
     skip-cert-verify: true
 EOF
+            if [[ -n "$obfs" ]]; then printf '    obfs: salamander\n    obfs-password: %s\n' "$obfs"; fi
             ;;
         anytls)
             local password=$(echo "$json" | jq -r '.password')
@@ -15995,7 +16216,9 @@ external_link_to_surge() {
         hysteria2)
             local password=$(echo "$json" | jq -r '.password')
             local sni=$(echo "$json" | jq -r '.sni')
-            echo "$name = hysteria2, $server, $port, password=$password, sni=$sni, skip-cert-verify=true"
+            local obfs
+            obfs=$(_hy2_surge_obfs "$json") || return 1
+            printf '%s\n' "$name = hysteria2, $server, $port, password=$password, sni=$sni, skip-cert-verify=true$obfs"
             ;;
         anytls)
             local password=$(echo "$json" | jq -r '.password')
@@ -16499,6 +16722,10 @@ gen_v2ray_sub() {
         server_ip="[$ipv6]"
     fi
 
+    local xray_mlkem=false
+    if [[ "$installed" =~ (^|[[:space:]])vless(-xhttp)?($|[[:space:]]) ]] && _xray_reality_mlkem_required; then
+        xray_mlkem=true
+    fi
     for protocol in $installed; do
         [[ -z "$selected_protocol" || "$protocol" == "$selected_protocol" ]] || continue
         local core cfg_stream
@@ -16535,7 +16762,9 @@ gen_v2ray_sub() {
                     else
                         local user_name=$(jq -r '.user_name // ""' <<< "$cfg")
                         local remark=$(_local_share_name "$protocol" "$server_ip" "$cfg" "$core")
-                        [[ -n "$server_ip" ]] && link=$(gen_xray_vless_link "$server_ip" "$cfg" "$remark")
+                        local mlkem=false
+                        [[ "$core" != xray ]] || mlkem="$xray_mlkem"
+                        [[ -n "$server_ip" ]] && link=$(gen_xray_vless_link "$server_ip" "$cfg" "$remark" "$mlkem")
                     fi
                     ;;
                 naive)
@@ -16559,7 +16788,8 @@ gen_v2ray_sub() {
                     [[ -n "$server_ip" ]] && link=$(gen_ss_legacy_link "$server_ip" "$actual_port" "$method" "$password" "$country_code")
                     ;;
                 hy2)
-                    [[ -n "$server_ip" ]] && link=$(gen_hy2_link "$server_ip" "$actual_port" "$password" "$sni" "$country_code")
+                    [[ -n "$server_ip" ]] && link=$(gen_hy2_link "$server_ip" "$actual_port" "$password" "$sni" "$country_code" \
+                        "$(jq -r '.obfs_password // empty' <<<"$cfg")")
                     ;;
                 tuic)
                     [[ -n "$server_ip" ]] && link=$(gen_tuic_link "$server_ip" "$actual_port" "$uuid" "$password" "$sni" "$country_code")
@@ -16616,6 +16846,10 @@ gen_clash_sub() {
         server_ip="$ipv6"
     fi
 
+    local xray_mlkem=false
+    if [[ "$installed" =~ (^|[[:space:]])vless(-xhttp)?($|[[:space:]]) ]] && _xray_reality_mlkem_required; then
+        xray_mlkem=true
+    fi
     for protocol in $installed; do
         [[ -z "$selected_protocol" || "$protocol" == "$selected_protocol" ]] || continue
         local core cfg_stream
@@ -16655,6 +16889,10 @@ gen_clash_sub() {
                     printf 'Clash 跳过 VLESS 节点 %s：当前仅导出 RAW REALITY，未支持 XHTTP / VLESS Encryption。\n' "$name" >&2
                     continue
                 fi
+                local mlkem_line=""
+                if [[ "$core" == xray && "$xray_mlkem" == true ]]; then
+                    mlkem_line=$'\n      support-x25519mlkem768: true'
+                fi
                 [[ -n "$server_ip" ]] && proxy="  - name: $yaml_name
     type: vless
     server: \"$server_ip\"
@@ -16667,7 +16905,7 @@ gen_clash_sub() {
     servername: $(jq -r '.sni | tojson' <<< "$cfg")
     reality-opts:
       public-key: $(jq -r '.public_key | tojson' <<< "$cfg")
-      short-id: $(jq -r '.short_id // "" | tojson' <<< "$cfg")
+      short-id: $(jq -r '.short_id // "" | tojson' <<< "$cfg")$mlkem_line
     client-fingerprint: chrome"
                 ;;
             ss2022)
@@ -16696,6 +16934,11 @@ gen_clash_sub() {
     password: $password
     sni: $sni
     skip-cert-verify: true"
+                local obfs
+                obfs=$(jq -r '.obfs_password // empty | tojson' <<<"$cfg") || return 1
+                if [[ -n "$proxy" && -n "$obfs" && "$obfs" != '""' ]]; then
+                    proxy+=$'\n    obfs: salamander\n    obfs-password: '"$obfs"
+                fi
                 ;;
             tuic)
                 [[ -n "$server_ip" ]] && proxy="  - name: \"$name\"
@@ -16841,7 +17084,11 @@ gen_surge_sub() {
                     [[ -n "$server_ip" ]] && proxy="$name = ss, $server_ip, $port, encrypt-method=$method, password=$password"
                     ;;
                 hy2)
-                    [[ -n "$server_ip" ]] && proxy="$name = hysteria2, $server_ip, $port, password=$password, sni=$sni, skip-cert-verify=true"
+                    if [[ -n "$server_ip" ]]; then
+                        local obfs
+                        obfs=$(_hy2_surge_obfs "$cfg") || return 1
+                        proxy="$name = hysteria2, $server_ip, $port, password=$password, sni=$sni, skip-cert-verify=true$obfs"
+                    fi
                     ;;
                 tuic)
                     [[ -n "$server_ip" ]] && proxy="$name = tuic, $server_ip, $port, uuid=$uuid, password=$password, sni=$sni, skip-cert-verify=true, alpn=h3"
@@ -17198,15 +17445,15 @@ setup_subscription_interactive() {
         fi
 
         # 检查是否被已安装协议占用
-        local conflict_proto=$(is_internal_port_occupied "$sub_port")
+        local conflict_proto=$(is_internal_port_occupied "$sub_port" subscription)
         if [[ -n "$conflict_proto" ]]; then
             _err "端口 $sub_port 已被 [$conflict_proto] 协议占用"
             _warn "请选择其他端口"
             continue
         fi
 
-        # 检查系统端口占用
-        if ss -tuln 2>/dev/null | grep -q ":$sub_port " || netstat -tuln 2>/dev/null | grep -q ":$sub_port "; then
+        # 订阅服务只监听 TCP。
+        if _system_port_occupied "$sub_port" subscription; then
             _warn "端口 $sub_port 已被系统占用"
             read -rp "  是否强制使用? [y/N]: " force
             [[ "$force" =~ ^[yY]$ ]] && break
@@ -19196,10 +19443,11 @@ _stage_script_update() {
 }
 
 # 返回 0 表示已更新，2 表示无需更新或用户取消，1 表示更新失败。
-_update_script_from_channel() {
+_update_script_from_channel() (
     local channel="$1" ref channel_label prompt
-    local tmp_file="" remote_ver="" downloaded_ver="" script_path system_script system_target
+    local tmp_file remote_ver script_path system_script system_target
     local script_stage="" system_stage="" rollback_stage=""
+    local lock_fd lock_dir=""
     ref=$(_script_update_ref "$channel") || { _err "未知脚本更新渠道: $channel"; return 1; }
     [[ "$channel" == dev ]] && channel_label="测试版 (dev)" || channel_label="稳定版 (main)"
 
@@ -19222,34 +19470,35 @@ _update_script_from_channel() {
         _info "将更新已安装的管理脚本 $script_path"
     fi
 
+    # 本次检查和替换使用同一个已经校验的文件。
+    if ! tmp_file=$(_fetch_script_tmp 10 "" "$ref") || [[ ! -f "$tmp_file" ]]; then
+        _err "无法从${channel_label}下载有效的脚本，请检查网络连接"
+        return 1
+    fi
+    trap 'rm -f -- "$tmp_file" "$script_stage" "$system_stage" "$rollback_stage"; _operation_lock_cleanup' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    remote_ver=$(_extract_script_version "$tmp_file") || remote_ver=""
     if [[ "$channel" == stable ]]; then
-        remote_ver=$(_get_latest_script_version_from_raw "$ref")
-        if [[ -z "$remote_ver" ]]; then
-            _err "无法获取远程版本信息"
+        if [[ ! "$remote_ver" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            _err "稳定版脚本缺少有效版本标识，已拒绝更新"
             return 1
         fi
         echo -e "  最新版本: ${C}v${remote_ver}${NC}"
-        if ! _script_update_is_available "$channel" "$script_path" "$script_path" "$remote_ver"; then
+        if ! _script_update_is_available "$channel" "$script_path" "$tmp_file" "$remote_ver"; then
             _ok "已是最新稳定版"
             return 2
         fi
         prompt="发现新稳定版本，是否更新? [Y/n]: "
     else
-        tmp_file=$(_fetch_script_tmp 10 "" "$ref")
-        if [[ -z "$tmp_file" || ! -f "$tmp_file" ]]; then
-            _err "下载测试版失败，请检查网络连接或 dev 分支"
-            return 1
-        fi
-        remote_ver=$(_extract_script_version "$tmp_file")
-        if [[ -z "$remote_ver" || ! "$remote_ver" =~ ^[0-9A-Za-z._-]+$ ]]; then
-            rm -f "$tmp_file"
+        if [[ ! "$remote_ver" =~ ^[0-9A-Za-z._-]+$ ]]; then
             _err "测试版脚本缺少有效版本标识，已拒绝更新"
             return 1
         fi
         echo -e "  测试渠道: ${Y}dev${NC}"
         echo -e "  远程版本: ${C}v${remote_ver}${NC}"
         if ! _script_update_is_available "$channel" "$script_path" "$tmp_file" "$remote_ver"; then
-            rm -f "$tmp_file"
             _ok "当前脚本内容已与 dev 分支一致"
             return 2
         fi
@@ -19260,81 +19509,58 @@ _update_script_from_channel() {
     _line
     local confirm=""
     if ! read -rp "  $prompt" confirm; then
-        [[ -n "$tmp_file" ]] && rm -f "$tmp_file"
         _warn "未读取到更新确认，已取消"
         return 2
     fi
-    if [[ "$confirm" =~ ^[nN]$ ]]; then
-        [[ -n "$tmp_file" ]] && rm -f "$tmp_file"
+    [[ "$confirm" =~ ^[nN]$ ]] && return 2
+
+    _operation_lock_acquire "${system_script}.lock" || { _err "无法锁定系统脚本"; return 1; }
+    system_target=$(readlink -f -- "$system_script" 2>/dev/null) || system_target=""
+    [[ -f "$system_target" ]] || system_target=""
+    # 等待确认期间，本地脚本可能已被更新。
+    if [[ "$channel" == stable ]] &&
+       ! _script_update_is_available "$channel" "$script_path" "$tmp_file" "$remote_ver"; then
+        _ok "当前脚本已达到或超过本次下载的版本，已取消替换"
         return 2
     fi
 
     _info "更新中..."
-    if [[ -z "$tmp_file" ]]; then
-        tmp_file=$(_fetch_script_tmp 10 "" "$ref")
-    fi
-    if [[ -z "$tmp_file" || ! -f "$tmp_file" ]]; then
-        _err "下载失败，请检查网络连接"
-        return 1
-    fi
-    downloaded_ver=$(_extract_script_version "$tmp_file")
-    if [[ -z "$downloaded_ver" || ! "$downloaded_ver" =~ ^[0-9A-Za-z._-]+$ ]]; then
-        rm -f "$tmp_file"
-        _err "下载脚本缺少有效版本标识，已拒绝更新"
-        return 1
-    fi
-    if [[ "$channel" == stable ]] &&
-       ! _script_update_is_available "$channel" "$script_path" "$tmp_file" "$downloaded_ver"; then
-        rm -f "$tmp_file"
-        _ok "下载内容不是更高版本，已取消替换"
-        return 2
-    fi
-    remote_ver="$downloaded_ver"
-    SCRIPT_REMOTE_VERSION="$remote_ver"
-
     if ! script_stage=$(_stage_script_update "$tmp_file" "$script_path"); then
         if [[ -n "$system_target" && "$system_target" != "$script_path" ]]; then
             _warn "无法为 $script_path 创建更新暂存文件，改用已安装的管理脚本 $system_target"
             script_path="$system_target"
             if ! _script_update_is_available "$channel" "$script_path" "$tmp_file" "$remote_ver"; then
-                rm -f "$tmp_file"
                 _ok "已安装的管理脚本无需更新"
                 return 2
             fi
             script_stage=$(_stage_script_update "$tmp_file" "$script_path") || script_stage=""
         fi
         if [[ -z "$script_stage" ]]; then
-            rm -f "$tmp_file"
             _err "无法为 $script_path 创建更新暂存文件，请检查所在目录的写入权限和磁盘空间"
             return 1
         fi
     fi
-    if [[ -n "$system_target" && "$system_target" != "$script_path" ]]; then
+    if [[ -n "$system_target" && "$system_target" != "$script_path" ]] &&
+       { [[ "$channel" == dev ]] || _version_gt "$remote_ver" "$(_extract_script_version "$system_target")"; }; then
         system_stage=$(_stage_script_update "$tmp_file" "$system_target") || {
-            rm -f "$tmp_file" "$script_stage"
             _err "无法为系统脚本 $system_target 创建更新暂存文件，请检查所在目录的写入权限和磁盘空间"
             return 1
         }
     fi
     if ! cp -p "$script_path" "${script_path}.bak" 2>/dev/null; then
-        rm -f "$tmp_file" "$script_stage" "$system_stage"
         _err "无法备份当前脚本，已取消更新"
         return 1
     fi
-    rm -f "$tmp_file"
 
     if ! mv -f "$script_stage" "$script_path"; then
-        rm -f "$script_stage" "$system_stage"
         _err "当前脚本替换失败"
         return 1
     fi
     if [[ -n "$system_stage" ]] && ! mv -f "$system_stage" "$system_target"; then
-        rm -f "$system_stage"
         rollback_stage=$(_stage_script_update "${script_path}.bak" "$script_path" preserve 2>/dev/null || true)
         if [[ -n "$rollback_stage" ]] && mv -f "$rollback_stage" "$script_path"; then
             _err "系统目录脚本同步失败，当前脚本已回滚"
         else
-            rm -f "$rollback_stage"
             _err "系统目录脚本同步与自动回滚均失败，原脚本备份位于 ${script_path}.bak"
         fi
         return 1
@@ -19347,7 +19573,7 @@ _update_script_from_channel() {
     echo -e "  ${D}备份文件: ${script_path}.bak${NC}"
     _line
     return 0
-}
+)
 
 do_update() {
     local channel="${1:-}" rc
@@ -19533,15 +19759,19 @@ dispatch_cli() {
         install_expire_check_cron
         exit 0
         ;;
-    --update-dev)
-        # 从 dev 分支检查并安装测试版脚本。
+    update|--update-dev)
+        local channel=stable
+        [[ "$1" == --update-dev ]] && channel=dev
         check_root
         init_log
-        do_update dev
+        do_update "$channel"
         exit $?
         ;;
     --help|-h)
-        echo "用法: $0 [选项]"
+        echo "用法: $0 [update | 选项]"
+        echo ""
+        echo "命令:"
+        echo "  update               从 main 分支检查并升级稳定版脚本"
         echo ""
         echo "选项:"
         echo "  --update-dev         从 dev 分支检查并升级测试版脚本"

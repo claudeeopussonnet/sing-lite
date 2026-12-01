@@ -26,5 +26,25 @@ jobs:
           printf '%s  %s\n' "$digest" "$RUNNER_TEMP/sing-box.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/sing-box.tar.gz" -C "$RUNNER_TEMP"
           echo "SING_TEST_SINGBOX_BIN=$RUNNER_TEMP/sing-box-1.14.4-linux-amd64/sing-box" >> "$GITHUB_ENV"
+      - name: Download verified official Xray and mihomo for loopback tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fetch_asset() {
+            local release asset target metadata url digest
+            release="$1" asset="$2" target="$3"
+            metadata=$(gh api "repos/$release")
+            url=$(jq -er --arg asset "$asset" '.assets[] | select(.name == $asset) | .browser_download_url' <<< "$metadata")
+            digest=$(jq -er --arg asset "$asset" '.assets[] | select(.name == $asset) | .digest | select(test("^sha256:[0-9a-f]{64}$")) | ltrimstr("sha256:")' <<< "$metadata")
+            curl -fsSL "$url" -o "$target"
+            printf '%s  %s\n' "$digest" "$target" | sha256sum -c -
+          }
+          fetch_asset XTLS/Xray-core/releases/tags/v26.11.9 Xray-linux-64.zip "$RUNNER_TEMP/xray.zip"
+          unzip -jq "$RUNNER_TEMP/xray.zip" xray -d "$RUNNER_TEMP"
+          fetch_asset MetaCubeX/mihomo/releases/tags/v1.19.31 mihomo-linux-amd64-compatible-v1.19.31.gz "$RUNNER_TEMP/mihomo.gz"
+          gzip -dc "$RUNNER_TEMP/mihomo.gz" > "$RUNNER_TEMP/mihomo"
+          chmod 700 "$RUNNER_TEMP/xray" "$RUNNER_TEMP/mihomo"
+          echo "SING_LIVE_XRAY_BIN=$RUNNER_TEMP/xray" >> "$GITHUB_ENV"
+          echo "SING_LIVE_MIHOMO_BIN=$RUNNER_TEMP/mihomo" >> "$GITHUB_ENV"
       - name: Regression tests with official core
         run: bash tests/run.sh

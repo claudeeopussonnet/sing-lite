@@ -126,6 +126,47 @@ for channel in stable dev; do
 done
 printf 'ok - missing launchers fall back to the installed script without requiring a config directory\n'
 
+# Exercise the command dispatcher against the same installed-script fixture.
+check_root() { :; }
+init_log() { :; }
+_ok() { printf '%s\n' "$*"; }
+main_menu() { forbidden main_menu; }
+select_script_update_channel() { forbidden select_script_update_channel; }
+help=$(bash "$TEST_ROOT/vless-server.sh" --help)
+grep -q '^  update ' <<<"$help" || fail 'stable update missing from command help'
+cp "$TEST_TMP/original.sh" "$installed"
+: >"$TEST_TMP/requests"
+(dispatch_cli update) <<<'n' >"$TEST_TMP/cli.log" 2>&1 || fail 'stable CLI cancellation failed'
+cmp "$TEST_TMP/original.sh" "$installed"
+[[ ! -e "$(cat "$TEST_TMP/download-path")" ]] || fail 'stable CLI cancellation left its download'
+
+(dispatch_cli update) </dev/null >"$TEST_TMP/cli.log" 2>&1 || fail 'stable CLI EOF cancellation failed'
+cmp "$TEST_TMP/original.sh" "$installed"
+[[ ! -e "$(cat "$TEST_TMP/download-path")" ]] || fail 'stable CLI EOF left its download'
+
+: >"$TEST_TMP/requests"
+(dispatch_cli update) <<<'y' >"$TEST_TMP/cli.log" 2>&1 || fail 'stable CLI update failed'
+[[ "$(grep '/commits/' "$TEST_TMP/requests")" == "https://api.github.com/repos/${SCRIPT_SOURCE_REPO}/commits/main" ]] ||
+    fail 'stable CLI did not resolve main exactly once'
+[[ "$(wc -l <"$TEST_TMP/requests")" == 3 ]] || fail 'stable CLI repeated its verified download'
+cmp "$TEST_TMP/remote-script" "$installed"
+cmp "$TEST_TMP/original.sh" "$installed.bak"
+[[ ! -e "$(cat "$TEST_TMP/download-path")" ]] || fail 'stable CLI update left its download'
+(dispatch_cli update) </dev/null >"$TEST_TMP/cli.log" 2>&1 || fail 'up-to-date stable CLI failed'
+grep -q '已是最新稳定版' "$TEST_TMP/cli.log" || fail 'up-to-date stable CLI did not report its status'
+cmp "$TEST_TMP/original.sh" "$installed.bak"
+
+: >"$TEST_TMP/requests"
+(dispatch_cli --update-dev) </dev/null >"$TEST_TMP/cli.log" 2>&1 || fail 'dev CLI check failed'
+grep -q '/commits/dev$' "$TEST_TMP/requests" || fail 'dev CLI did not resolve dev'
+touch "$TEST_TMP/network-failure"
+rc=0
+(dispatch_cli update) <<<'y' >"$TEST_TMP/cli.log" 2>&1 || rc=$?
+[[ "$rc" == 1 ]] || fail 'stable CLI did not report a failed download'
+cmp "$TEST_TMP/remote-script" "$installed"
+rm "$TEST_TMP/network-failure"
+printf 'ok - update checks main directly, reuses the verified download and handles cancellation, current versions and failures\n'
+
 # Simulate a launch directory where an atomic replacement cannot be staged.
 cp "$TEST_TMP/original.sh" "$TEST_TMP/current.sh"
 cp "$TEST_TMP/original.sh" "$installed"
@@ -148,7 +189,17 @@ _update_script_from_channel stable <<<'y' >"$TEST_TMP/menu.log" 2>&1 || rc=$?
 unset -f mktemp
 printf 'ok - launch directory staging failures update only the installed script without downgrading it\n'
 
+# An explicit stable update may update an older local launcher independently.
+cp "$TEST_TMP/original.sh" "$TEST_TMP/current.sh"
+cp "$installed" "$TEST_TMP/newer-installed"
+_update_script_from_channel stable <<<'y' >"$TEST_TMP/menu.log" 2>&1 ||
+    fail 'stable update could not update an older local launcher'
+cmp "$TEST_TMP/remote-script" "$TEST_TMP/current.sh"
+cmp "$TEST_TMP/newer-installed" "$installed"
+printf 'ok - stable updates do not overwrite a newer system script when updating another launcher\n'
+
 # A failure at the final system rename must roll back the already replaced launcher.
+cp "$TEST_TMP/original.sh" "$TEST_TMP/current.sh"
 cp "$TEST_TMP/original.sh" "$installed"
 mv() {
     [[ "${@: -1}" != "$installed" ]] || return 1
