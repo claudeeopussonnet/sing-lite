@@ -14,7 +14,7 @@ LOG_FILE="/var/log/sing-nft-forward.log"
 LOGROTATE_CONF="/etc/logrotate.d/sing-nft-forward"
 TABLE_NAME="sing_port_forward"
 SERVICE_NAME="nftables"
-SHORTCUT_NAME="sing-nftm"
+SHORTCUT_NAME="nftm"
 INSTALL_DIR="/etc/sing-lite/tools/nft-forward"
 INSTALL_SCRIPT="${INSTALL_DIR}/nft.sh"
 SHORTCUT_PATH="/usr/local/bin/${SHORTCUT_NAME}"
@@ -45,31 +45,37 @@ check_root() {
 
 # ============== 安装/更新快捷命令 ==============
 install_shortcut() {
-    local current_script
+    local current_script staged legacy="${SHORTCUT_PATH%/*}/sing-nftm"
     current_script=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")
 
-    mkdir -p "${INSTALL_DIR}" /usr/local/bin 2>/dev/null || {
+    mkdir -p "${INSTALL_DIR}" "${SHORTCUT_PATH%/*}" 2>/dev/null || {
         warn "无法创建快捷命令目录，已跳过快捷命令安装。"
         return 0
     }
 
     # 脚本不在固定目录时，复制一份到固定位置；以后删除下载文件也不受影响。
     if [[ "${current_script}" != "${INSTALL_SCRIPT}" ]]; then
-        if ! install -m 755 "${current_script}" "${INSTALL_SCRIPT}" 2>/dev/null; then
+        if ! staged=$(mktemp "${INSTALL_DIR}/.nft.XXXXXX") ||
+           ! install -m 700 "${current_script}" "$staged" ||
+           ! bash -n "$staged" || ! mv -fT "$staged" "${INSTALL_SCRIPT}"; then
+            rm -f "$staged"
             warn "无法安装脚本到 ${INSTALL_SCRIPT}，已跳过快捷命令安装。"
             return 0
         fi
-    else
-        chmod +x "${INSTALL_SCRIPT}" 2>/dev/null || true
+    elif [[ ! -x "$INSTALL_SCRIPT" ]]; then
+        chmod 700 "$INSTALL_SCRIPT" || return 1
     fi
 
-    if [[ ! -L "${SHORTCUT_PATH}" ]] || [[ "$(readlink -f "${SHORTCUT_PATH}" 2>/dev/null)" != "${INSTALL_SCRIPT}" ]]; then
-        if ln -sfn "${INSTALL_SCRIPT}" "${SHORTCUT_PATH}" 2>/dev/null; then
-            info "快捷命令已创建：以后输入 ${SHORTCUT_NAME} 即可打开管理工具。"
-            log_action "创建快捷命令 ${SHORTCUT_PATH} -> ${INSTALL_SCRIPT}"
-        else
-            warn "快捷命令创建失败，请手动执行：ln -sfn ${INSTALL_SCRIPT} ${SHORTCUT_PATH}"
+    if [[ ! -L "$SHORTCUT_PATH" || "$(readlink -f "$SHORTCUT_PATH")" != "$INSTALL_SCRIPT" ]]; then
+        if ! ln -sT "$INSTALL_SCRIPT" "$SHORTCUT_PATH" 2>/dev/null; then
+            warn "无法创建 ${SHORTCUT_PATH}，请检查同名文件或目录权限。"
+            return 0
         fi
+        info "快捷命令已创建：以后输入 ${SHORTCUT_NAME} 即可打开管理工具。"
+        log_action "创建快捷命令 ${SHORTCUT_PATH} -> ${INSTALL_SCRIPT}"
+    fi
+    if [[ -L "$legacy" && "$(readlink "$legacy")" == "$INSTALL_SCRIPT" ]]; then
+        rm -f "$legacy"
     fi
 }
 
@@ -1160,7 +1166,7 @@ main_menu() {
         echo "  [6]  诊断/自检"
         echo "  [7]  退出"
         echo "========================================"
-        read -rp "请选择操作 [1-7]: " choice
+        read -rp "请选择操作 [1-7]: " choice || return 0
 
         case "$choice" in
             1) do_install ;;

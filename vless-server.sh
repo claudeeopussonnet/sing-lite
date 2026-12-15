@@ -19781,10 +19781,17 @@ run_nftables_port_forwarding() {
     _line
 
     local script_url="https://raw.githubusercontent.com/${SCRIPT_SOURCE_REPO}/${SCRIPT_SOURCE_REF}/nft.sh"
-    local script_path="$CFG/tools/nft.sh"
-    mkdir -p "$CFG/tools" || return 1
+    local script_dir="$CFG/tools/nft-forward"
+    local script_path="$script_dir/nft.sh"
+    # 旧版脚本只创建 sing-nftm，首次进入时更新到支持 nftm 的版本。
+    if [[ ${1:-} != update && -f "$script_path" && -x "$script_path" && ! -L "$script_path" ]] &&
+       grep -qx 'SHORTCUT_NAME="nftm"' "$script_path" && bash -n "$script_path"; then
+        "$script_path"
+        return $?
+    fi
+    mkdir -p "$script_dir" || return 1
     local staged=""
-    staged=$(mktemp "${TMPDIR:-/tmp}/nft-forward.XXXXXX") || {
+    staged=$(mktemp "$script_dir/.nft.XXXXXX") || {
         _err "无法创建 nftables 脚本临时文件"
         return 1
     }
@@ -19806,9 +19813,9 @@ run_nftables_port_forwarding() {
         _err "nft.sh 与 GitHub 仓库内容校验不一致，已拒绝执行"
         return 1
     fi
-    if ! mv -f "$staged" "$script_path" || ! chmod +x "$script_path"; then
+    if ! bash -n "$staged" || ! chmod 700 "$staged" || ! mv -fT "$staged" "$script_path"; then
         rm -f "$staged"
-        _err "nft.sh 保存或授权失败"
+        _err "nft.sh 语法检查或安装失败"
         return 1
     fi
 
@@ -19822,13 +19829,15 @@ manage_port_forwarding_backends() {
         echo -e "  ${W}端口转发${NC}"
         _line
         _item "1" "Realm 转发"
-        _item "2" "nftables 转发"
+        _item "2" "nftables 转发 (nftm)"
+        _item "3" "更新并打开 nftm"
         _item "0" "返回"
         _line
         read -rp "  请选择: " choice
         case "$choice" in
             1) manage_port_forwarding ;;
-            2) run_nftables_port_forwarding; _pause ;;
+            2) run_nftables_port_forwarding || _pause ;;
+            3) run_nftables_port_forwarding update || _pause ;;
             0) return ;;
             *) _err "无效选择" ;;
         esac

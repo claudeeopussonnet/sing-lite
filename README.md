@@ -13,6 +13,16 @@ bash sing-lite.sh
 
 从本地副本打开管理菜单或安装协议时，只有版本号更高的副本才会自动替换已安装的管理脚本。要试用同版本的开发分支内容，可运行 `vless --update-dev`。
 
+## nftables 端口转发
+
+以 root 身份打开 `vless` →「端口转发」→「[2] nftables 转发」。首次进入会下载并校验 `nft.sh`，安装到 `/etc/sing-lite/tools/nft-forward/nft.sh`，并创建 `/usr/local/bin/nftm`。以后直接输入 `nftm` 即可启动，从菜单进入也会复用本地脚本。选择「[3] 更新并打开 nftm」可重新下载，校验失败会保留原脚本。
+
+也可以独立下载并运行，首次启动后即可删除下载的文件。新版会将指向本工具的旧快捷链接 `sing-nftm` 迁移到 `nftm`，保留其他同名文件。
+
+```bash
+curl -fL https://raw.githubusercontent.com/claudeeopussonnet/sing-lite/main/nft.sh -o nft.sh && bash -n nft.sh && bash nft.sh
+```
+
 ## 支持协议
 
 | 内核 | 协议 |
