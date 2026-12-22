@@ -8,7 +8,7 @@ umask 077
 if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) )); then
     if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
         echo "用法: $0 [update | 选项]"
-        echo "命令: update"
+        echo "命令: update [--force]"
         echo "选项: --update-dev, --tg-bot-poll, --check-expire, --setup-expire-cron, --help"
         echo "运行功能需要 Bash 4.1 或更高版本。"
         if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
@@ -23,7 +23,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
     exit 1
 fi
 #═══════════════════════════════════════════════════════════════════════════════
-#  sing-lite v1.2.4 [服务端]
+#  sing-lite v1.2.5 [服务端]
 #  官方 sing-box、Xray 与 Surge 原厂 Snell v5/v6。
 #  配置目录 /etc/sing-lite，快捷命令 vless。
 #  适配: Alpine/Debian/Ubuntu/CentOS
@@ -34,7 +34,7 @@ fi
 #  作者地址:https://docs.vaiox.de/
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="1.2.4"
+readonly VERSION="1.2.5"
 readonly AUTHOR="Zyx0rx"
 readonly REPO_URL="https://github.com/claudeeopussonnet/sing-lite"
 readonly SCRIPT_REPO="claudeeopussonnet/sing-lite"
@@ -726,13 +726,14 @@ db_add_user() {
     _db_apply --arg c "$core" --arg p "$proto" --arg n "$name" --arg u "$uuid" \
        --arg cr "$created" --arg exp "$expire_date" '
         .[$c][$p] as $cfg |
-        if ($cfg | type) == "array" then
-            # 多端口: 添加到第一个端口实例
-            .[$c][$p][0].users = ((.[$c][$p][0].users // []) + [{name:$n,uuid:$u,enabled:true,created:$cr,expire_date:$exp}])
-        else
-            # 单端口: 正常添加
-            .[$c][$p].users = ((.[$c][$p].users // []) + [{name:$n,uuid:$u,enabled:true,created:$cr,expire_date:$exp}])
-        end
+        def append_user:
+            (if $p == "ss2022" then
+                if has("users") then . else .users=[{name:"default",uuid:.password,enabled:true}] end |
+                if any(.users[]; .name == $n) then error("用户已存在") else del(.ss2022_single_key) end
+             else . end) |
+            .users = ((.users // []) + [{name:$n,uuid:$u,enabled:true,created:$cr,expire_date:$exp}]);
+        if ($cfg | type) == "array" then .[$c][$p][0] |= append_user
+        else .[$c][$p] |= append_user end
     ' || return 1
 
     # 如果设置了到期日期，自动安装过期检查 cron
@@ -1455,19 +1456,39 @@ uninstall_expire_check_cron() {
 # 多端口时合并所有端口的用户，无 users 的端口输出默认用户
 
 
+# 旧版自动迁移只复制了密码，未添加到期、路由等账号属性。
+readonly SS2022_MIGRATED_JQ='
+    def copied_default:
+        (.method == "2022-blake3-aes-128-gcm" or .method == "2022-blake3-aes-256-gcm") and
+        (.password | type == "string" and length > 0) and
+        .users == [{name:"default",uuid:.password,enabled:true}] and .ss2022_single_key != true;
+'
+
 # 迁移旧数据库到新格式 (兼容性)
 # 将单用户配置迁移为多用户格式
 db_migrate_to_multiuser() {
     [[ -f "$DB_FILE" ]] || return 0
     _db_lock_acquire || return 1
-    local migrated staged now rc=1
-    if ! migrated=$(jq '
+    local migrated staged now rc=1 config="$CFG/singbox.json"
+    [[ -f "$config" && -r "$config" ]] || config=/dev/null
+    if ! migrated=$(jq --rawfile config "$config" "$SS2022_MIGRATED_JQ"'
+        ($config | try fromjson catch null) as $live |
+        def migrate_ss:
+            . as $record |
+            if (has("users") | not) and (.password // "") != "" then
+                .users=[{name:"default",uuid:.password,enabled:true}] | .ss2022_single_key=true
+            elif copied_default and any($live.inbounds[]?;
+                .type == "shadowsocks" and .listen_port == $record.port and
+                .method == $record.method and .password == $record.password and (has("users") | not))
+            then .ss2022_single_key=true
+            else . end;
         def migrate:
             if has("users") or ((.uuid // .password // .username // "") == "") then .
             else .users=[{name:"default",uuid:(.uuid // .password // .username),enabled:true}] end;
         . as $original |
         .singbox |= with_entries(
-            if .key == "snell-v5" or .key == "snell-v6-singbox" or .key == "ss2022-shadowtls" then . else
+            if .key == "ss2022" then .value |= (if type == "array" then map(migrate_ss) else migrate_ss end)
+            elif .key == "snell-v5" or .key == "snell-v6-singbox" or .key == "ss2022-shadowtls" then . else
                 .value |= (if type == "array" then map(migrate) else migrate end)
             end) |
         .xray = ((.xray // {}) | with_entries(
@@ -6364,10 +6385,22 @@ _update_core_with_channel_select() {
     [[ "$current" != 未安装 ]] || { _err "核心尚未安装"; return 1; }
     _item 1 '当前稳定版'
     _item 2 '当前测试版'
+    _item 3 "强制重装当前版本 ($current)"
     _item 0 '返回'
     read -rp '  请选择: ' choice || return 1
-    case "$choice" in 1) channel=stable ;; 2) channel=prerelease ;; 0) return 0 ;; *) return 1 ;; esac
-    version=$(_core_target_version "$binary" "$channel") || { _err "查询失败"; return 1; }
+    case "$choice" in
+        1) channel=stable ;;
+        2) channel=prerelease ;;
+        3)
+            version="${current#v}"
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([A-Za-z.-][A-Za-z0-9.-]*)?$ ]] || { _err "无法识别当前核心版本"; return 1; }
+            channel=stable ;;
+        0) return 0 ;;
+        *) return 1 ;;
+    esac
+    if [[ "$choice" != 3 ]]; then
+        version=$(_core_target_version "$binary" "$channel") || { _err "查询失败"; return 1; }
+    fi
     [[ -n "$version" ]] || { _err "查询失败"; return 1; }
     _info "更新 $name: $current → $version"
     case "$binary" in
@@ -6715,6 +6748,8 @@ _lite_singbox_inbounds() {
         elif $p == "ss2022" or $p == "ss-legacy" or $p == "ss2022-shadowtls" then
             (if $c | has("users") then
                 if ($users | length) == 0 then error("no enabled Shadowsocks users")
+                elif $p == "ss2022" and $c.ss2022_single_key == true and ($c.users | length) == 1 then
+                    {password:($users[0].uuid // $users[0].password)}
                 elif $c.method == "2022-blake3-aes-128-gcm" or $c.method == "2022-blake3-aes-256-gcm" then
                     {users:[$users[] | {name:($p+"-"+.name),password:(.uuid // .password)}],password:$c.password}
                 elif ($users | length) == 1 then {password:($users[0].uuid // $users[0].password)}
@@ -8040,6 +8075,7 @@ regenerate_singbox_protocol_join_info() {
             .users[] | select(.enabled != false) | $c + {uuid:.uuid,name:.name,
                 username:(.username // .name),password:(if $p == "tuic" then (.password // $c.password)
                 elif ($p == "ss2022" or $p == "ss2022-shadowtls") and
+                    ($c.ss2022_single_key != true or ($c.users | length) != 1) and
                     ($c.method == "2022-blake3-aes-128-gcm" or $c.method == "2022-blake3-aes-256-gcm")
                 then ($c.password + ":" + (.uuid // .password)) else (.password // .uuid) end)}
         else . end' "$DB_FILE") || { rm -f "$tmp"; return 1; }
@@ -8398,6 +8434,7 @@ _apply_singbox_vless_config_locked() {
     [[ " $SINGBOX_PROTOCOLS " == *" $protocol "* ]] || return 1
     case "$action" in
         add|replace|remove) ;;
+        restore-single) [[ "$protocol" == ss2022 ]] || return 1 ;;
         *) return 1 ;;
     esac
     [[ "$action" == add || "$old_port" =~ ^[0-9]+$ || ( "$action" == remove && "$old_port" == all ) ]] || return 1
@@ -8414,13 +8451,19 @@ _apply_singbox_vless_config_locked() {
     svc status sing-singbox >/dev/null 2>&1 && touch "$snapshot/running"
     svc enabled sing-singbox >/dev/null 2>&1 && touch "$snapshot/enabled"
     local operation=start
-    if jq --arg protocol "$protocol" --arg action "$action" --arg old "$old_port" --argjson record "$record" "$PORT_TRANSPORTS"'
+    if jq --arg protocol "$protocol" --arg action "$action" --arg old "$old_port" --argjson record "$record" "$PORT_TRANSPORTS$SS2022_MIGRATED_JQ"'
         def records: port_records;
         (.singbox[$protocol] // [] | [records]) as $current |
         if ($action != "add" and $old != "all" and
             ([$current[] | select((.port | tostring) == $old)] | length) != 1) or
            ($action == "remove" and ($current | length) == 0)
         then error("target missing")
+        elif $action == "restore-single" then
+            def restore:
+                if (.port | tostring) != $old then .
+                elif copied_default then .ss2022_single_key=true
+                else error("仅支持恢复旧版自动复制密码的默认账号") end;
+            .singbox.ss2022 |= (if type == "array" then map(restore) else restore end)
         elif $action != "remove" and
               any(port_conflicts($record.port; $protocol; "singbox"; $protocol;
                   (if $action == "replace" then $old else "" end)); true)
@@ -8448,9 +8491,11 @@ _apply_singbox_vless_config_locked() {
         elif generate_singbox_config "$snapshot/candidate.json" &&
              regenerate_singbox_protocol_join_info "$protocol" &&
              mv "$snapshot/candidate.json" "$CFG/singbox.json"; then
-            runtime_changed=true
+            if [[ "$action" != restore-single || -f "$snapshot/running" ]]; then runtime_changed=true; fi
             [[ ! -f "$snapshot/running" ]] || operation=restart
-            if create_singbox_service &&
+            if [[ "$action" == restore-single ]]; then
+                if [[ ! -f "$snapshot/running" ]] || { svc restart sing-singbox && _wait_for_singbox_ready; }; then success=true; fi
+            elif create_singbox_service &&
                { [[ "$action" == remove ]] || svc enable sing-singbox; } &&
                { [[ "$action" == remove && ! -f "$snapshot/running" ]] ||
                  { svc "$operation" sing-singbox && _wait_for_singbox_ready; }; } &&
@@ -8460,7 +8505,7 @@ _apply_singbox_vless_config_locked() {
         fi
     fi
     if [[ "$success" == true ]]; then
-        [[ "$action" == remove ]] || unset INSTALL_MODE REPLACE_PORT
+        [[ "$action" == remove || "$action" == restore-single ]] || unset INSTALL_MODE REPLACE_PORT
         rm -rf "$snapshot"
         return 0
     fi
@@ -17068,7 +17113,8 @@ _db_subscription_rows() {
                 uuid: ($user.uuid // $cfg.uuid),
                 password: (if $proto == "ss2022" or $proto == "ss2022-shadowtls" then
                     ($user.uuid // $user.password) as $key |
-                    if $cfg.method == "2022-blake3-aes-128-gcm" or $cfg.method == "2022-blake3-aes-256-gcm"
+                    if ($cfg.ss2022_single_key != true or ($cfg.users | length) != 1) and
+                       ($cfg.method == "2022-blake3-aes-128-gcm" or $cfg.method == "2022-blake3-aes-256-gcm")
                     then $cfg.password + ":" + $key else $key end
                 elif (["hy2", "anytls", "naive", "socks", "ss-legacy"] | index($proto)) != null
                 then ($user.password // $user.uuid // $cfg.password) else ($user.password // $cfg.password) end),
@@ -18594,6 +18640,11 @@ _add_user() {
     echo -e "  路由: ${G}$routing_display${NC}"
     _line
 
+    if [[ "$proto" == ss2022 ]] && jq -e '.singbox.ss2022 | (if type == "array" then .[0] else . end) |
+        .ss2022_single_key == true or (has("users") | not)' "$DB_FILE" >/dev/null; then
+        _warn "添加用户将启用 SS2022 多用户认证，原单段密码将失效，请同步刷新客户端订阅。"
+    fi
+
     read -rp "  确认添加? [Y/n]: " confirm
     [[ "$confirm" =~ ^[nN]$ ]] && return
 
@@ -19099,6 +19150,23 @@ _configure_tg_notify() {
 
 
 
+_restore_ss2022_single_key() {
+    local ports port confirm
+    ports=$(jq -r "$SS2022_MIGRATED_JQ"'
+        .singbox.ss2022 // empty | (if type == "array" then .[] else . end) |
+        select(copied_default) | .port' "$DB_FILE") || return 1
+    [[ -n "$ports" ]] || { _info "没有可恢复的 SS2022 默认账号"; return 0; }
+    _info "可恢复的 SS2022 端口：${ports//$'\n'/, }"
+    read -rp "  输入要恢复的端口（回车取消）: " port || return 1
+    [[ -n "$port" ]] || return 0
+    [[ "$port" =~ ^[0-9]+$ && $'\n'"$ports"$'\n' == *$'\n'"$port"$'\n'* ]] || { _err "端口无效"; return 1; }
+    _warn "端口 $port 将恢复原单段密码，当前双段密码将失效。"
+    read -rp "  确认恢复？[y/N]: " confirm || return 1
+    [[ "$confirm" =~ ^[yY]$ ]] || return 0
+    _apply_singbox_vless_config '{}' restore-single "$port" ss2022 || { _err "恢复失败"; return 1; }
+    _ok "已恢复单段密码，请刷新已发布的订阅并更新客户端。"
+}
+
 # 用户管理主菜单
 manage_users() {
     while true; do
@@ -19127,6 +19195,7 @@ manage_users() {
         _item "e" "设置到期日期"
         _item "r" "修改用户路由"
         _item "s" "查看用户分享链接"
+        _item "k" "恢复 SS2022 原单段密码"
         _line
         _item "t" "TG 通知配置"
         _item "0" "返回"
@@ -19134,6 +19203,7 @@ manage_users() {
 
         read -rp "  请选择: " choice
         case $choice in
+            k) _restore_ss2022_single_key; _pause ;;
             1)
                 if _select_protocol_for_users; then
                     _show_users_list "$SELECTED_CORE" "$SELECTED_PROTO"
@@ -19843,6 +19913,8 @@ select_script_update_channel() {
     _line
     _item "1" "稳定版 ${D}(main，默认)${NC}"
     _item "2" "测试版 ${Y}(dev)${NC}"
+    _item "3" "强制更新稳定版 (main，允许同版本覆盖)"
+    _item "4" "强制更新测试版 (dev，允许相同内容覆盖)"
     _item "0" "返回"
     _line
 
@@ -19851,11 +19923,14 @@ select_script_update_channel() {
         read -rp "  请选择更新渠道 [1]: " choice || return 1
         choice="${choice:-1}"
         case "$choice" in
-            1) SELECTED_SCRIPT_UPDATE_CHANNEL="stable"; return 0 ;;
-            2) SELECTED_SCRIPT_UPDATE_CHANNEL="dev"; return 0 ;;
+            1|3) SELECTED_SCRIPT_UPDATE_CHANNEL="stable" ;;
+            2|4) SELECTED_SCRIPT_UPDATE_CHANNEL="dev" ;;
             0) return 1 ;;
-            *) _err "无效选择" ;;
+            *) _err "无效选择"; continue ;;
         esac
+        SELECTED_SCRIPT_UPDATE_FORCE=false
+        [[ "$choice" == 3 || "$choice" == 4 ]] && SELECTED_SCRIPT_UPDATE_FORCE=true
+        return 0
     done
 }
 
@@ -19875,9 +19950,9 @@ _script_update_is_available() {
         stable)
             current_ver=$(_extract_script_version "$current_file") || current_ver=""
             [[ "$current_ver" =~ ^[0-9]+(\.[0-9]+)*$ ]] || current_ver="$VERSION"
-            _version_gt "$remote_ver" "$current_ver"
+            [[ "${5:-false}" == true && "$remote_ver" == "$current_ver" ]] || _version_gt "$remote_ver" "$current_ver"
             ;;
-        dev) ! cmp -s "$current_file" "$remote_file" ;;
+        dev) [[ "${5:-false}" == true ]] || ! cmp -s "$current_file" "$remote_file" ;;
         *) return 1 ;;
     esac
 }
@@ -19903,7 +19978,7 @@ _stage_script_update() {
 
 # 返回 0 表示已更新，2 表示无需更新或用户取消，1 表示更新失败。
 _update_script_from_channel() (
-    local channel="$1" ref channel_label prompt
+    local channel="$1" force="${2:-false}" ref channel_label prompt
     local tmp_file remote_ver script_path system_script system_target
     local script_stage="" system_stage="" rollback_stage=""
     local lock_fd lock_dir=""
@@ -19945,7 +20020,7 @@ _update_script_from_channel() (
             return 1
         fi
         echo -e "  最新版本: ${C}v${remote_ver}${NC}"
-        if ! _script_update_is_available "$channel" "$script_path" "$tmp_file" "$remote_ver"; then
+        if ! _script_update_is_available "$channel" "$script_path" "$tmp_file" "$remote_ver" "$force"; then
             _ok "已是最新稳定版"
             return 2
         fi
@@ -19957,7 +20032,7 @@ _update_script_from_channel() (
         fi
         echo -e "  测试渠道: ${Y}dev${NC}"
         echo -e "  远程版本: ${C}v${remote_ver}${NC}"
-        if ! _script_update_is_available "$channel" "$script_path" "$tmp_file" "$remote_ver"; then
+        if ! _script_update_is_available "$channel" "$script_path" "$tmp_file" "$remote_ver" "$force"; then
             _ok "当前脚本内容已与 dev 分支一致"
             return 2
         fi
@@ -19965,6 +20040,7 @@ _update_script_from_channel() (
         prompt="发现 dev 分支新内容，是否更新? [Y/n]: "
     fi
 
+    [[ "$force" != true ]] || prompt="强制更新为 ${channel_label} v${remote_ver}，确认覆盖? [Y/n]: "
     _line
     local confirm=""
     if ! read -rp "  $prompt" confirm; then
@@ -19978,7 +20054,7 @@ _update_script_from_channel() (
     [[ -f "$system_target" ]] || system_target=""
     # 等待确认期间，本地脚本可能已被更新。
     if [[ "$channel" == stable ]] &&
-       ! _script_update_is_available "$channel" "$script_path" "$tmp_file" "$remote_ver"; then
+       ! _script_update_is_available "$channel" "$script_path" "$tmp_file" "$remote_ver" "$force"; then
         _ok "当前脚本已达到或超过本次下载的版本，已取消替换"
         return 2
     fi
@@ -19988,7 +20064,7 @@ _update_script_from_channel() (
         if [[ -n "$system_target" && "$system_target" != "$script_path" ]]; then
             _warn "无法为 $script_path 创建更新暂存文件，改用已安装的管理脚本 $system_target"
             script_path="$system_target"
-            if ! _script_update_is_available "$channel" "$script_path" "$tmp_file" "$remote_ver"; then
+            if ! _script_update_is_available "$channel" "$script_path" "$tmp_file" "$remote_ver" "$force"; then
                 _ok "已安装的管理脚本无需更新"
                 return 2
             fi
@@ -20000,7 +20076,7 @@ _update_script_from_channel() (
         fi
     fi
     if [[ -n "$system_target" && "$system_target" != "$script_path" ]] &&
-       { [[ "$channel" == dev ]] || _version_gt "$remote_ver" "$(_extract_script_version "$system_target")"; }; then
+       { [[ "$channel" == dev ]] || _script_update_is_available "$channel" "$system_target" "$tmp_file" "$remote_ver" "$force"; }; then
         system_stage=$(_stage_script_update "$tmp_file" "$system_target") || {
             _err "无法为系统脚本 $system_target 创建更新暂存文件，请检查所在目录的写入权限和磁盘空间"
             return 1
@@ -20035,13 +20111,14 @@ _update_script_from_channel() (
 )
 
 do_update() {
-    local channel="${1:-}" rc
+    local channel="${1:-}" force="${2:-false}" rc
     if [[ -z "$channel" ]]; then
         select_script_update_channel || return 0
         channel="$SELECTED_SCRIPT_UPDATE_CHANNEL"
+        force="${SELECTED_SCRIPT_UPDATE_FORCE:-false}"
     fi
 
-    if _update_script_from_channel "$channel"; then
+    if _update_script_from_channel "$channel" "$force"; then
         exit 0
     else
         rc=$?
@@ -20256,21 +20333,23 @@ dispatch_cli() {
         exit 0
         ;;
     update|--update-dev)
-        local channel=stable
+        local channel=stable force=false
+        if [[ $# -eq 2 && "$2" == --force ]]; then force=true
+        elif [[ $# -gt 1 ]]; then _err "用法: vless $1 [--force]"; exit 1; fi
         [[ "$1" == --update-dev ]] && channel=dev
         check_root
         init_log
-        do_update "$channel"
+        do_update "$channel" "$force"
         exit $?
         ;;
     --help|-h)
         echo "用法: $0 [update | 选项]"
         echo ""
         echo "命令:"
-        echo "  update               从 main 分支检查并升级稳定版脚本"
+        echo "  update [--force]     从 main 更新稳定版脚本，--force 允许同版本覆盖"
         echo ""
         echo "选项:"
-        echo "  --update-dev         从 dev 分支检查并升级测试版脚本"
+        echo "  --update-dev [--force]  从 dev 更新测试版脚本，--force 允许相同内容覆盖"
         echo "  --tg-bot-poll        处理 Telegram 用户机器人消息 (用于定时任务)"
         echo "  --check-expire       检查并禁用过期用户 (用于定时任务)"
         echo "  --setup-expire-cron  安装过期检查定时任务"

@@ -127,6 +127,13 @@ done
 printf 'ok - missing launchers fall back to the installed script without requiring a config directory\n'
 
 # Exercise the command dispatcher against the same installed-script fixture.
+for choice in 3 4 1 2; do
+    select_script_update_channel <<<"$choice" >/dev/null 2>&1
+    case "$choice" in
+        3|4) [[ "$SELECTED_SCRIPT_UPDATE_FORCE" == true ]] ;;
+        *) [[ "$SELECTED_SCRIPT_UPDATE_FORCE" == false ]] ;;
+    esac
+done
 check_root() { :; }
 init_log() { :; }
 _ok() { printf '%s\n' "$*"; }
@@ -155,6 +162,17 @@ cmp "$TEST_TMP/original.sh" "$installed.bak"
 (dispatch_cli update) </dev/null >"$TEST_TMP/cli.log" 2>&1 || fail 'up-to-date stable CLI failed'
 grep -q '已是最新稳定版' "$TEST_TMP/cli.log" || fail 'up-to-date stable CLI did not report its status'
 cmp "$TEST_TMP/original.sh" "$installed.bak"
+
+printf '\n# local edit\n' >>"$installed"
+cp "$installed" "$TEST_TMP/edited"
+(dispatch_cli update --force) <<<'n' >"$TEST_TMP/cli.log" 2>&1
+cmp "$TEST_TMP/edited" "$installed"
+(dispatch_cli update --force) <<<'y' >"$TEST_TMP/cli.log" 2>&1
+cmp "$TEST_TMP/remote-script" "$installed"
+cmp "$TEST_TMP/edited" "$installed.bak"
+(dispatch_cli --update-dev --force) <<<'y' >"$TEST_TMP/cli.log" 2>&1
+cmp "$TEST_TMP/remote-script" "$installed.bak"
+printf 'ok - force updates allow equal versions with confirmation and backups\n'
 
 : >"$TEST_TMP/requests"
 (dispatch_cli --update-dev) </dev/null >"$TEST_TMP/cli.log" 2>&1 || fail 'dev CLI check failed'
@@ -194,6 +212,10 @@ cp "$TEST_TMP/original.sh" "$TEST_TMP/current.sh"
 cp "$installed" "$TEST_TMP/newer-installed"
 _update_script_from_channel stable <<<'y' >"$TEST_TMP/menu.log" 2>&1 ||
     fail 'stable update could not update an older local launcher'
+cmp "$TEST_TMP/remote-script" "$TEST_TMP/current.sh"
+cmp "$TEST_TMP/newer-installed" "$installed"
+printf '\n# same version launcher\n' >>"$TEST_TMP/current.sh"
+_update_script_from_channel stable true <<<'y' >"$TEST_TMP/menu.log" 2>&1
 cmp "$TEST_TMP/remote-script" "$TEST_TMP/current.sh"
 cmp "$TEST_TMP/newer-installed" "$installed"
 printf 'ok - stable updates do not overwrite a newer system script when updating another launcher\n'

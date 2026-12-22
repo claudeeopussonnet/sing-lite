@@ -166,3 +166,57 @@ for INSTALL_RESULT in 0 1; do
     grep -qx start "$TEST_TMP/service-calls" || fail 'upgrade rollback did not restart original service'
 done
 printf 'ok - failed activation and partial installer failure restore original core, config and running service\n'
+
+# A menu migration followed by core replacement must preserve the on-wire SS2022 mode.
+seed_fixture
+SERVICE_RUNNING=true
+SERVICE_ENABLED=true
+FAIL_OPERATION=''
+write_mock_core 1.14.4
+cp "$CFG/bin/sing-box" "$TEST_TMP/candidate-core"
+if [[ -n "${SING_TEST_SINGBOX_BIN:-}" ]]; then cp "$SING_TEST_SINGBOX_BIN" "$TEST_TMP/candidate-core"; fi
+cat >"$DB_FILE" <<'JSON'
+{"singbox":{"ss2022":{"port":21458,"method":"2022-blake3-aes-128-gcm","password":"MDEyMzQ1Njc4OWFiY2RlZg=="}},"xray":{},"routing":{"warp_mode":"disabled"}}
+JSON
+generate_singbox_config
+cp "$CFG/singbox.json" "$TEST_TMP/single"
+db_migrate_to_multiuser
+_install_checked_singbox_binary "$TEST_TMP/candidate-core"
+cmp "$CFG/singbox.json" "$TEST_TMP/single"
+assert_json '.singbox.ss2022.ss2022_single_key == true' "$DB_FILE"
+regenerate_singbox_protocol_join_info ss2022
+grep -Fq "ss://$(printf %s '2022-blake3-aes-128-gcm:MDEyMzQ1Njc4OWFiY2RlZg==' | base64 -w0)@" "$CFG/ss2022.join" || fail 'JOIN changed single key'
+gen_clash_sub >"$TEST_TMP/single-clash"
+grep -q 'password: MDEyMzQ1Njc4OWFiY2RlZg==$' "$TEST_TMP/single-clash" || fail 'subscription changed single key'
+
+# The old database may already contain a copied default while the live file is still single-key.
+rewrite_db 'del(.singbox.ss2022.ss2022_single_key)'
+db_migrate_to_multiuser
+_install_checked_singbox_binary "$TEST_TMP/candidate-core"
+cmp "$CFG/singbox.json" "$TEST_TMP/single"
+db_add_user singbox ss2022 alice 'ZmVkY2JhOTg3NjU0MzIxMA=='
+assert_json '.inbounds[0].users | length == 2'
+printf 'ok - SS2022 single key survives migration, upgrade, JOIN and subscriptions until explicit user addition\n'
+
+rewrite_db '.singbox.ss2022 |= [(. | .users = [.users[0]]), (.port = 21459)]'
+generate_singbox_config
+regenerate_singbox_protocol_join_info ss2022
+db_migrate_to_multiuser
+assert_json 'all(.singbox.ss2022[]; has("ss2022_single_key") | not)' "$DB_FILE"
+artifacts+=("$CFG/ss2022.join")
+save_artifacts
+_restore_ss2022_single_key <<< $'21458\nn'
+assert_artifacts_restored
+FAIL_OPERATION=restart
+if _restore_ss2022_single_key <<< $'21458\ny'; then fail 'failed restart committed SS2022 restore'; fi
+assert_artifacts_restored
+[[ "$SERVICE_RUNNING" == true ]] || fail 'restore rollback did not restart service'
+SERVICE_RUNNING=false
+_restore_ss2022_single_key <<< $'21458\ny'
+[[ "$SERVICE_RUNNING" == false ]] || fail 'restore started stopped service'
+db_migrate_to_multiuser
+_install_checked_singbox_binary "$TEST_TMP/candidate-core"
+assert_json 'any(.inbounds[]; .listen_port == 21458 and (has("users") | not) and .password == "MDEyMzQ1Njc4OWFiY2RlZg==") and
+    any(.inbounds[]; .listen_port == 21459 and (.users | length) == 2)'
+if _apply_singbox_vless_config '{}' restore-single 21459 ss2022; then fail 'real multi-user port converted'; fi
+printf 'ok - SS2022 recovery is opt-in, per-port, rollback-safe and preserves stopped services\n'

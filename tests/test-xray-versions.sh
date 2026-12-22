@@ -403,3 +403,9 @@ update_core_menu <<<'1
 assert_no_activation
 assert_clean
 printf 'ok - Xray version display and update menu dispatch current official channels\n'
+: >"$TEST_TMP/requests"
+_update_core_with_channel_select xray '' xray '' '' <<<'3' >"$TEST_TMP/reinstall"
+grep -Fq '/v26.3.0-beta.1/Xray-linux-' "$TEST_TMP/requests" || fail 'reinstall did not download the installed version'
+assert_no_activation
+assert_clean
+printf 'ok - forced reinstall downloads the exact installed core even on prerelease\n'
