@@ -23,7 +23,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
     exit 1
 fi
 #═══════════════════════════════════════════════════════════════════════════════
-#  sing-lite v1.2.3 [服务端]
+#  sing-lite v1.2.4 [服务端]
 #  官方 sing-box、Xray 与 Surge 原厂 Snell v5/v6。
 #  配置目录 /etc/sing-lite，快捷命令 vless。
 #  适配: Alpine/Debian/Ubuntu/CentOS
@@ -34,7 +34,7 @@ fi
 #  作者地址:https://docs.vaiox.de/
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="1.2.3"
+readonly VERSION="1.2.4"
 readonly AUTHOR="Zyx0rx"
 readonly REPO_URL="https://github.com/claudeeopussonnet/sing-lite"
 readonly SCRIPT_REPO="claudeeopussonnet/sing-lite"
@@ -17049,23 +17049,7 @@ _load_sub_info() {
 
 # 生成 V2Ray/通用 Base64 订阅内容
 db_subscription_configs() {
-    local core="$1" proto="$2"
-    db_protocol_configs "$core" "$proto" | jq -c --arg proto "$proto" '
-        . as $cfg |
-        if has("users") then
-            (.users // [])[] | select(.enabled != false) | . as $user |
-            $cfg + {
-                uuid: ($user.uuid // $cfg.uuid),
-                password: ($user.password //
-                    (if (["hy2", "anytls", "naive", "socks", "ss2022", "ss-legacy"] | index($proto)) != null
-                     then ($user.uuid // $cfg.password) else $cfg.password end)),
-                username: ($user.username //
-                    (if $proto == "socks" or $proto == "naive" then $user.name else $cfg.username end)),
-                user_name: $user.name,
-                share_multi: ([$cfg.users[]? | select(.enabled != false)] | length > 1)
-            } | del(.users)
-        else . end
-    '
+    _db_subscription_rows "$1" "$2" '' '' json
 }
 
 # 单次 jq 输出订阅节点常用标量字段与紧凑配置 JSON（以 \x1f 分隔），
@@ -17074,7 +17058,7 @@ _db_subscription_rows() {
     local core="$1" proto="$2" selected_port="${3:-}" selected_user="${4:-}"
     [[ -f "$DB_FILE" ]] || return 1
     jq -r --arg core "$core" --arg proto "$proto" \
-        --arg sel_port "$selected_port" --arg sel_user "$selected_user" '
+        --arg sel_port "$selected_port" --arg sel_user "$selected_user" --arg format "${5:-rows}" '
         .[$core][$proto] // empty |
         (if type == "array" then .[] elif type == "object" then . else empty end) |
         . as $cfg |
@@ -17082,9 +17066,12 @@ _db_subscription_rows() {
             (.users // [])[] | select(.enabled != false) | . as $user |
             $cfg + {
                 uuid: ($user.uuid // $cfg.uuid),
-                password: ($user.password //
-                    (if (["hy2", "anytls", "naive", "socks", "ss2022", "ss-legacy"] | index($proto)) != null
-                     then ($user.uuid // $cfg.password) else $cfg.password end)),
+                password: (if $proto == "ss2022" or $proto == "ss2022-shadowtls" then
+                    ($user.uuid // $user.password) as $key |
+                    if $cfg.method == "2022-blake3-aes-128-gcm" or $cfg.method == "2022-blake3-aes-256-gcm"
+                    then $cfg.password + ":" + $key else $key end
+                elif (["hy2", "anytls", "naive", "socks", "ss-legacy"] | index($proto)) != null
+                then ($user.password // $user.uuid // $cfg.password) else ($user.password // $cfg.password) end),
                 username: ($user.username //
                     (if $proto == "socks" or $proto == "naive" then $user.name else $cfg.username end)),
                 user_name: $user.name,
@@ -17093,7 +17080,7 @@ _db_subscription_rows() {
         else . end) |
         select($sel_port == "" or ((.port // "") | tostring) == $sel_port) |
         select($sel_user == "" or (.user_name // "default") == $sel_user) |
-        [
+        if $format == "json" then tojson else [
             ((.port // "") | tostring),
             (.user_name // ""),
             (.uuid // ""),
@@ -17114,7 +17101,7 @@ _db_subscription_rows() {
             (.stls_password // ""),
             (.obfs_password // ""),
             tojson
-        ] | join("\u001f")
+        ] | join("\u001f") end
     ' "$DB_FILE" 2>/dev/null
 }
 

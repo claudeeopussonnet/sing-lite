@@ -25,6 +25,8 @@ curl -fL https://raw.githubusercontent.com/claudeeopussonnet/sing-lite/main/nft.
 
 ## 支持协议
 
+SS2022 AES 入站配置了用户时，即使只有一个启用的用户，Mihomo、Surge 和通用订阅也需要使用 `服务端密钥:用户密钥`。若旧订阅只有一段密钥，更新脚本后请在落地服务器的「订阅管理」中刷新订阅，再让客户端重新拉取。
+
 | 内核 | 协议 |
 | --- | --- |
 | sing-box | VLESS REALITY、SS2022、Shadowsocks、SOCKS5、Hysteria2、TUIC v5、AnyTLS、Naive、SS2022 + ShadowTLS v3、Snell v5/v6 |

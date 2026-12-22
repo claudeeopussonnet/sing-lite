@@ -82,3 +82,18 @@ for output in "$TEST_TMP/enabled-generic" "$TEST_TMP/enabled-clash" "$TEST_TMP/e
     grep -q '00000000-0000-4000-8000-000000000005' "$output" || fail "implicit enabled user missing from $output"
 done
 printf 'ok - share/subscription output excludes disabled credentials and includes enabled users\n'
+
+rewrite_db '.singbox = {ss2022:[
+    {port:21458,method:"2022-blake3-aes-128-gcm",password:"MDEyMzQ1Njc4OWFiY2RlZg==",
+     users:[{name:"active",uuid:"ZmVkY2JhOTg3NjU0MzIxMA=="},{name:"off",uuid:"disabled-key",enabled:false}]},
+    {port:21459,method:"2022-blake3-aes-128-gcm",password:"AAAAAAAAAAAAAAAAAAAAAA=="}]}'
+pair='MDEyMzQ1Njc4OWFiY2RlZg==:ZmVkY2JhOTg3NjU0MzIxMA=='
+gen_clash_sub >"$TEST_TMP/ss-clash"
+gen_surge_sub >"$TEST_TMP/ss-surge"
+gen_v2ray_sub | base64 -d >"$TEST_TMP/ss-links"
+grep -Fq "password: $pair" "$TEST_TMP/ss-clash" || fail 'Mihomo missing SS2022 key pair'
+grep -Fq "password=$pair" "$TEST_TMP/ss-surge" || fail 'Surge missing SS2022 key pair'
+grep -Fq "ss://$(printf '2022-blake3-aes-128-gcm:%s' "$pair" | base64 -w0)@" "$TEST_TMP/ss-links" || fail 'SS2022 URI missing key pair'
+db_subscription_configs singbox ss2022 | jq -se --arg pair "$pair" \
+    'map(.password) == [$pair,"AAAAAAAAAAAAAAAAAAAAAA=="]' >/dev/null || fail 'incorrect SS2022 user selection'
+printf 'ok - SS2022 AES subscriptions preserve both keys for one enabled user and standalone passwords\n'
