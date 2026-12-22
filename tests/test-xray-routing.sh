@@ -265,12 +265,41 @@ nodes = [dict(base, name='socks', type='socks', username='test-user', password='
 db['chain_proxy'] = dict(nodes=nodes)
 json.dump(db, open(path, 'w'))
 PY
+# Upgrade a legacy config from the shared node database using the candidate core.
+_apply_xray_routing_rules '[{"type":"ai","outbound":"chain:ss"},{"type":"google","outbound":"chain:vless"}]'
+jq '(.outbounds[] | select(.tag == "chain-ss").settings) |= {servers:[.]}' "$CFG/xray.json" >"$TEST_TMP/legacy.json"
+cp "$TEST_TMP/legacy.json" "$CFG/xray.json"
+cp "$DB_FILE" "$TEST_TMP/before-upgrade"
+mkdir -p "$CFG/bin"
+printf 'original 26.11.9 fixture\n' >"$CFG/bin/xray"
+cat >"$TEST_TMP/candidate" <<'SH'
+#!/usr/bin/env bash
+if [[ "$1" == version ]]; then echo 'Xray 26.12.22'; exit 0; fi
+[[ "$1 $2" == 'run -test' ]] || exit 1
+jq -e 'all(.outbounds[]; .settings.servers == null and .settings.vnext == null)' "${@: -1}" >/dev/null || exit 1
+if [[ -n "${SING_TEST_XRAY_BIN:-}" ]]; then exec "$SING_TEST_XRAY_BIN" "$@"; fi
+SH
+_install_checked_xray_binary "$TEST_TMP/candidate" 26.12.22
+cmp "$TEST_TMP/before-upgrade" "$DB_FILE"
+assert_json 'any(.outbounds[]; .tag == "chain-ss" and .protocol == "shadowsocks" and
+    .settings == {address:"192.0.2.2",port:443,method:"aes-128-gcm",password:"test-pass"}) and
+    any(.outbounds[]; .tag == "chain-vless" and .settings.flow == "xtls-rprx-vision")' "$CFG/xray.json"
+printf 'ok - upgrade rebuilds legacy Shadowsocks and mixed chain outbounds without editing nodes\n'
+
 for name in socks http ss vmess vless trojan; do
     _apply_xray_routing_rules "[{\"type\":\"ai\",\"outbound\":\"chain:$name\"}]"
-    jq -e --arg tag "chain-$name" 'any(.outbounds[]; .tag == $tag) and .routing.rules[0].outboundTag == $tag' "$CFG/xray.json" >/dev/null || fail 'missing native chain'
+    jq -e --arg tag "chain-$name" '
+        .routing.rules[0].outboundTag == $tag and
+        any(.outbounds[]; .tag == $tag and .settings == ({address:"192.0.2.2",port:443} +
+            (if .protocol == "socks" or .protocol == "http" then {user:"test-user",pass:"test-pass"}
+             elif .protocol == "shadowsocks" then {method:"aes-128-gcm",password:"test-pass"}
+             elif .protocol == "trojan" then {password:"test-pass"}
+             elif .protocol == "vmess" then {id:"00000000-0000-4000-8000-000000000002",security:"auto"}
+             else {id:"00000000-0000-4000-8000-000000000002",encryption:"none",flow:"xtls-rprx-vision"} end)))' \
+        "$CFG/xray.json" >/dev/null || fail "invalid flat settings for $name"
 done
 gen_xray_chain_outbound vless >"$TEST_TMP/vless-outbound.json"
-assert_json '.settings.vnext[0].users[0].flow == "xtls-rprx-vision" and .streamSettings.realitySettings.shortId == "0001"' "$TEST_TMP/vless-outbound.json"
+assert_json '.settings.flow == "xtls-rprx-vision" and .streamSettings.realitySettings.shortId == "0001"' "$TEST_TMP/vless-outbound.json"
 gen_xray_chain_outbound vmess >"$TEST_TMP/vmess-outbound.json"
 assert_json '.streamSettings.wsSettings == {path:"/test",headers:{Host:"proxy.example"}}' "$TEST_TMP/vmess-outbound.json"
 save_state
@@ -300,7 +329,7 @@ printf 'ok - six native chain protocols, authentication/TLS/REALITY/flow/transpo
 
 db_set_warp_mode official
 _apply_xray_routing_rules '[{"type":"ai","outbound":"warp"}]'
-assert_json 'any(.outbounds[]; .tag == "warp" and .protocol == "socks" and .settings.servers[0] == {address:"127.0.0.1",port:40000})' "$CFG/xray.json"
+assert_json 'any(.outbounds[]; .tag == "warp" and .protocol == "socks" and .settings == {address:"127.0.0.1",port:40000})' "$CFG/xray.json"
 jq -n '{private_key:"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=",public_key:"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI=",
     address_v4:"172.16.0.2/32",address_v6:"2606:4700:110:1234::2/128",endpoint:"[2606:4700:d0::a29f:c001]:2408",reserved:[1,2,3]}' >"$WARP_CONF_FILE"
 db_set_warp_mode wgcf

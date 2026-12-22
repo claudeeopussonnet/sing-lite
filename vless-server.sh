@@ -23,7 +23,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
     exit 1
 fi
 #═══════════════════════════════════════════════════════════════════════════════
-#  sing-lite v1.2.2 [服务端]
+#  sing-lite v1.2.3 [服务端]
 #  官方 sing-box、Xray 与 Surge 原厂 Snell v5/v6。
 #  配置目录 /etc/sing-lite，快捷命令 vless。
 #  适配: Alpine/Debian/Ubuntu/CentOS
@@ -34,7 +34,7 @@ fi
 #  作者地址:https://docs.vaiox.de/
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="1.2.2"
+readonly VERSION="1.2.3"
 readonly AUTHOR="Zyx0rx"
 readonly REPO_URL="https://github.com/claudeeopussonnet/sing-lite"
 readonly SCRIPT_REPO="claudeeopussonnet/sing-lite"
@@ -8692,7 +8692,7 @@ gen_xray_warp_outbound() {
             _err "Xray WARP 官方客户端出口不可用"; return 1;
         }
         jq -n --argjson port "$WARP_OFFICIAL_PORT" \
-            '{tag:"warp",protocol:"socks",settings:{servers:[{address:"127.0.0.1",port:$port}]}}'
+            '{tag:"warp",protocol:"socks",settings:{address:"127.0.0.1",port:$port}}'
     elif [[ "$mode" == wgcf && -s "$WARP_CONF_FILE" ]]; then
         jq -e '
             def key: type == "string" and test("^[A-Za-z0-9+/]{43}=$");
@@ -8765,13 +8765,15 @@ gen_xray_chain_outbound() {
         need($network == "grpc" or (.serviceName // "") == ""; "非 gRPC 节点包含服务名") |
         need($network != "grpc" or $host == ""; "gRPC 节点包含无法表达的 Host") |
         {tag:$tag,protocol:.type,settings:
-            (if .type == "socks" or .type == "http" then {servers:[{address:.server,port:.port} +
-                (if (.username // "") != "" or (.password // "") != "" then {users:[{user:(.username // ""),pass:(.password // "") }]} else {} end)]}
-             elif .type == "shadowsocks" then {servers:[{address:.server,port:.port,method:.method,password:.password}]}
-             elif .type == "trojan" then {servers:[{address:.server,port:.port,password:.password}]}
-             else {vnext:[{address:.server,port:.port,users:[{id:.uuid} +
-                (if .type == "vmess" then {alterId:0,security:(.cipher // "auto")}
-                 else {encryption:(.encryption // "none"),flow:(.flow // "")} end)]}]} end),
+            ({address:.server,port:.port} +
+             (if .type == "socks" or .type == "http" then
+                  if (.username // "") != "" or (.password // "") != "" then
+                      {user:(.username // ""),pass:(.password // "")}
+                  else {} end
+              elif .type == "shadowsocks" then {method:.method,password:.password}
+              elif .type == "trojan" then {password:.password}
+              elif .type == "vmess" then {id:.uuid,security:(.cipher // "auto")}
+              else {id:.uuid,encryption:(.encryption // "none"),flow:(.flow // "")} end)),
          streamSettings:({network:(if $network == "tcp" then "raw" elif $network == "http" then "h2" else $network end),security:$security} +
             (if $security == "tls" then {tlsSettings:({serverName:(if (.sni // "") == "" then .server else .sni end),
                 allowInsecure:(.insecure == true or .insecure == "1")} +
