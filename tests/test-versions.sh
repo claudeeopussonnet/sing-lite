@@ -16,7 +16,7 @@ print(hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest(
 PY
 )
 curl() {
-    local output='' url='' arg
+    local output='' url='' arg args="$*"
     [[ ! -f "$TEST_TMP/network-failure" ]] || return 22
     while (($#)); do
         case "$1" in
@@ -33,10 +33,21 @@ curl() {
             jq -n --arg sha "$(cat "$TEST_TMP/commit")" '{sha:$sha}' ;;
         "https://raw.githubusercontent.com/${SCRIPT_SOURCE_REPO}/$(cat "$TEST_TMP/commit")/${SCRIPT_SOURCE_PATH}")
             [[ -n "$output" ]] || fail 'script download missing output path'
+            [[ "$args" == *"--retry 2 "* ]] || fail 'missing transient retries'
+            [[ "${raw_failure:-false}" != true ]] || return 22
             cp "$TEST_TMP/remote-script" "$output"
             printf '%s\n' "$output" >"$TEST_TMP/download-path" ;;
         "https://api.github.com/repos/${SCRIPT_SOURCE_REPO}/contents/${SCRIPT_SOURCE_PATH}?ref=$(cat "$TEST_TMP/commit")")
-            jq -n --arg sha "${mock_blob:-$git_blob}" '{sha:$sha}' ;;
+            [[ "${contents_failure:-false}" != true ]] || return 22
+            if [[ -n "$output" ]]; then
+                [[ "$args" == *'Accept: application/vnd.github.raw+json'* ]] || fail 'missing raw API header'
+                cp "$TEST_TMP/remote-script" "$output"
+                printf '%s\n' "$output" >"$TEST_TMP/download-path"
+            else
+                jq -n --arg sha "${mock_blob:-$git_blob}" '{sha:$sha}'
+            fi ;;
+        "https://api.github.com/repos/${SCRIPT_SOURCE_REPO}/git/trees/$(cat "$TEST_TMP/commit")")
+            jq -n --arg sha "${mock_blob:-$git_blob}" '{tree:[{type:"blob",path:"vless-server.sh",sha:$sha}]}' ;;
         *) fail "unexpected HTTP request: $url" ;;
     esac
 }
@@ -68,7 +79,13 @@ if _check_script_update; then fail 'failed remote query accepted cached script v
 rm "$TEST_TMP/network-failure"
 printf 'ok - script branches resolve live commits and failed queries discard stale results\n'
 
+[[ "$(raw_failure=true _get_latest_script_version_from_raw main)" == 99.2.0 ]]
+[[ "$(contents_failure=true _get_latest_script_version_from_raw dev)" == 99.2.0 ]]
+if raw_failure=true contents_failure=true _fetch_script_tmp 5 10 main; then fail 'missing downloads accepted'; fi
 mock_blob=cccccccccccccccccccccccccccccccccccccccc
+if raw_failure=true _fetch_script_tmp 5 10 main; then fail 'bad API blob accepted'; fi
+if contents_failure=true _fetch_script_tmp 5 10 main; then fail 'bad tree digest accepted'; fi
+printf 'ok - script fallback downloads and metadata require matching pinned digests\n'
 if _fetch_script_tmp 5 10 dev >"$TEST_TMP/rejected" 2>&1; then fail 'mismatched GitHub blob accepted'; fi
 [[ ! -e "$(cat "$TEST_TMP/download-path")" ]] || fail 'rejected script download was not removed'
 printf 'ok - commit-pinned script downloads require a matching GitHub blob digest\n'

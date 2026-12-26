@@ -23,7 +23,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
     exit 1
 fi
 #═══════════════════════════════════════════════════════════════════════════════
-#  sing-lite v1.2.7 [服务端]
+#  sing-lite v1.2.8 [服务端]
 #  官方 sing-box、Xray 与 Surge 原厂 Snell v5/v6。
 #  配置目录 /etc/sing-lite，快捷命令 vless。
 #  适配: Alpine/Debian/Ubuntu/CentOS
@@ -34,7 +34,7 @@ fi
 #  作者地址:https://docs.vaiox.de/
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="1.2.7"
+readonly VERSION="1.2.8"
 readonly AUTHOR="Zyx0rx"
 readonly REPO_URL="https://github.com/claudeeopussonnet/sing-lite"
 readonly SCRIPT_REPO="claudeeopussonnet/sing-lite"
@@ -5489,10 +5489,15 @@ _get_file_mtime() {
 
 # 下载脚本到临时文件（回显临时文件路径）
 _verify_github_blob() {
-    local repo="$1" ref="$2" path="$3" file="$4" expected actual size
+    local repo="$1" ref="$2" path="$3" file="$4" expected
     expected=$(curl -fsSL --connect-timeout 10 --max-time 30 \
         "https://api.github.com/repos/${repo}/contents/${path}?ref=${ref}" |
         jq -r '.sha // empty' 2>/dev/null) || return 1
+    _check_blob_digest "$file" "$expected"
+}
+
+_check_blob_digest() {
+    local file="$1" expected="$2" actual size
     [[ "$expected" =~ ^[0-9a-f]{40}$ ]] || return 1
     size=$(wc -c <"$file" | tr -d '[:space:]')
     if command -v sha1sum >/dev/null 2>&1; then
@@ -5513,10 +5518,34 @@ _script_update_ref() {
     esac
 }
 
-_verify_script_blob() {
-    local file="$1" ref="${2:-$SCRIPT_SOURCE_REF}"
-    _verify_github_blob "$SCRIPT_SOURCE_REPO" "$ref" "$SCRIPT_SOURCE_PATH" "$file" &&
-        bash -n "$file"
+_script_github_request() {
+    local connect="$1" limit="$2"
+    shift 2
+    curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 --retry-delay 1 \
+        --connect-timeout "$connect" --max-time "$limit" --retry-max-time "$limit" "$@"
+}
+
+_download_script_commit() {
+    local file="$1" commit="$2" connect="$3" limit="$4" expected metadata
+    local api="https://api.github.com/repos/$SCRIPT_SOURCE_REPO"
+    local contents="$api/contents/$SCRIPT_SOURCE_PATH?ref=$commit"
+    if ! _script_github_request "$connect" "$limit" -o "$file" \
+        "https://raw.githubusercontent.com/$SCRIPT_SOURCE_REPO/$commit/$SCRIPT_SOURCE_PATH"; then
+        _warn "GitHub Raw 下载失败，改用同一提交的 GitHub API" >&2
+        _script_github_request "$connect" "$limit" -H 'Accept: application/vnd.github.raw+json' \
+            -o "$file" "$contents" || { _err "GitHub API 下载脚本失败" >&2; return 1; }
+    fi
+    if metadata=$(_script_github_request "$connect" "$limit" "$contents"); then
+        expected=$(jq -r '.sha // empty' <<<"$metadata") || return 1
+    else
+        _warn "无法获取文件元数据，改用同一提交的 Git 树校验" >&2
+        metadata=$(_script_github_request "$connect" "$limit" "$api/git/trees/$commit") ||
+            { _err "无法获取 GitHub 校验信息" >&2; return 1; }
+        expected=$(jq -r --arg path "$SCRIPT_SOURCE_PATH" \
+            '.tree[] | select(.type == "blob" and .path == $path) | .sha' <<<"$metadata") || return 1
+    fi
+    _check_blob_digest "$file" "$expected" || { _err "脚本 GitHub blob 校验失败" >&2; return 1; }
+    bash -n "$file" || { _err "下载的脚本语法检查失败" >&2; return 1; }
 }
 
 _fetch_script_tmp() {
@@ -5524,18 +5553,17 @@ _fetch_script_tmp() {
     local commit tmp_file
     [[ "$ref" =~ ^[A-Za-z0-9._/-]+$ ]] || return 1
     # 分支解析到当前提交，再按同一提交下载和校验，避免 raw 分支缓存。
-    commit=$(curl -fsSL -H 'Cache-Control: no-cache' --connect-timeout "$connect_timeout" \
-        --max-time "$max_time" "https://api.github.com/repos/${SCRIPT_SOURCE_REPO}/commits/${ref}" |
-        jq -er '.sha | select(test("^[0-9a-f]{40}$"))') || return 1
+    local metadata
+    metadata=$(_script_github_request "$connect_timeout" "$max_time" -H 'Cache-Control: no-cache' \
+        "https://api.github.com/repos/${SCRIPT_SOURCE_REPO}/commits/${ref}") ||
+        { _err "无法查询 GitHub 分支 $ref 的当前提交" >&2; return 1; }
+    commit=$(jq -er '.sha | select(test("^[0-9a-f]{40}$"))' <<<"$metadata") || return 1
     tmp_file=$(mktemp 2>/dev/null || mktemp /tmp/sing-lite-script.XXXXXX 2>/dev/null) || {
         _err "无法创建脚本下载临时文件，请检查临时目录权限和磁盘空间"
         return 1
     }
-    if ! curl -fsSL --connect-timeout "$connect_timeout" --max-time "$max_time" \
-        -o "$tmp_file" "https://raw.githubusercontent.com/${SCRIPT_SOURCE_REPO}/${commit}/${SCRIPT_SOURCE_PATH}" ||
-       ! _verify_script_blob "$tmp_file" "$commit"; then
+    if ! _download_script_commit "$tmp_file" "$commit" "$connect_timeout" "$max_time"; then
         rm -f "$tmp_file"
-        _err "脚本下载或 GitHub blob 校验失败"
         return 1
     fi
     printf '%s\n' "$tmp_file"
@@ -12464,7 +12492,7 @@ _refresh_rules() {
     fi
     if (( result )); then status=失败; _err "$core 规则检查失败"; else _ok "$core 规则检查完成"; fi
     tmp=$(mktemp "$CFG/.rules-status.XXXXXX") || return 1
-    printf '%s %s\n' "$(date '+%F %T')" "$status" >"$tmp" &&
+    printf '%s %s\n' "$(date +%s)" "$status" >"$tmp" &&
         mv -f "$tmp" "$CFG/$core-rules.status" || { rm -f "$tmp"; return 1; }
     return "$result"
 }
@@ -12523,7 +12551,7 @@ UNIT
 Description=Daily sing-lite rule refresh
 
 [Timer]
-OnCalendar=*-*-* 04:00:00
+OnCalendar=*-*-* 20:00:00 UTC
 RandomizedDelaySec=1h
 Persistent=true
 
@@ -12537,10 +12565,32 @@ UNIT
     fi
 )
 
+# 北京时间 04:00 对应前一天 UTC 20:00，不依赖宿主机时区或夏令时。
+_migrate_rule_timer() (
+    local timer="$SYSTEMD_DIR/sing-lite-rules.timer" tmp
+    [[ -f "$timer" && ! -L "$timer" ]] || return 0
+    grep -Fxq 'OnCalendar=*-*-* 04:00:00' "$timer" || return 0
+    _rule_timer_enabled || return 0
+    tmp=$(mktemp -d "$SYSTEMD_DIR/.sing-lite-migrate.XXXXXX") || return 1
+    trap 'rm -rf "$tmp"' EXIT
+    cp -p "$timer" "$tmp/old" &&
+        sed 's/^OnCalendar=\*-\*-\* 04:00:00$/OnCalendar=*-*-* 20:00:00 UTC/' "$timer" >"$tmp/new" &&
+        mv -f "$tmp/new" "$timer" || return 1
+    if ! systemctl daemon-reload || ! systemctl restart sing-lite-rules.timer; then
+        mv -f "$tmp/old" "$timer" || { trap - EXIT; _err "原定时器备份保留在 $tmp/old"; return 1; }
+        systemctl daemon-reload && systemctl restart sing-lite-rules.timer
+        return 1
+    fi
+)
+
 # 仅为已有代理配置的系统补装。保留菜单关闭记录和管理员手动禁用的单元。
 _ensure_default_rule_timer() {
     [[ "$DISTRO" != alpine && ( -s "$CFG/singbox.json" || -s "$CFG/xray.json" ) ]] || return 0
-    [[ ! -e "$CFG/rules-auto.disabled" && ! -e "$SYSTEMD_DIR/sing-lite-rules.timer" ]] || return 0
+    [[ ! -e "$CFG/rules-auto.disabled" ]] || return 0
+    if [[ -e "$SYSTEMD_DIR/sing-lite-rules.timer" ]]; then
+        _migrate_rule_timer || _warn "定时器切换至北京时间失败，请在规则集管理中检查"
+        return 0
+    fi
     if _install_rule_timer; then
         _ok "已开启每日分流规则自动更新"
     else
@@ -12590,13 +12640,13 @@ _show_rule_status() {
     local core="$1" tags tag source state next binary day clock result label
     local -A states=() sources=()
     local -a labels=()
-    _group_label "更新状态"
+    _group_label "更新状态（北京时间 UTC+8）"
     if [[ "$DISTRO" == alpine ]]; then
         _menu_status 自动更新 "仅支持手动更新" "$Y"
     elif _rule_timer_enabled; then
-        next=$(LC_ALL=C systemctl show sing-lite-rules.timer -p NextElapseUSecRealtime --value 2>/dev/null) || next=''
+        next=$(TZ=UTC LC_ALL=C systemctl show sing-lite-rules.timer -p NextElapseUSecRealtime --value 2>/dev/null) || next=''
         if [[ -n "$next" && "$next" != n/a ]]; then
-            next=$(LC_ALL=C date -d "$next" '+%F %T' 2>/dev/null || printf '%s' "$next")
+            next=$(TZ=UTC-8 LC_ALL=C date -d "$next" '+%F %T' 2>/dev/null) || next=待调度
         else
             next=待调度
         fi
@@ -12607,7 +12657,16 @@ _show_rule_status() {
         _menu_status 自动更新 "已关闭（两个内核）" "$Y"
     fi
     if [[ -s "$CFG/$core-rules.status" ]] && read -r day clock result <"$CFG/$core-rules.status"; then
-        _menu_status 上次检查 "$day $clock"
+        # 旧版保存服务器本地日期与时间，新版使用 Unix 时间戳。
+        local epoch last
+        if [[ "$day" =~ ^[0-9]+$ ]]; then
+            epoch="$day"
+            result="$clock"
+        else
+            epoch=$(date -d "$day $clock" +%s 2>/dev/null) || epoch=''
+        fi
+        last=$(TZ=UTC-8 date -d "@$epoch" '+%F %T' 2>/dev/null) || last=暂无记录
+        _menu_status 上次检查 "$last"
         if [[ "$result" == 成功 ]]; then _menu_status 检查结果 "$result" "$G"
         else _menu_status 检查结果 "$result" "$R"; fi
     else

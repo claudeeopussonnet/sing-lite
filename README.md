@@ -14,4 +14,4 @@ curl -fsSL https://raw.githubusercontent.com/claudeeopussonnet/sing-lite/main/vl
 2. 选择需要的协议，按提示设置端口并完成安装。
 3. 在服务器防火墙和云平台安全组中放行所选协议需要的端口。
 
-安装完成后，运行 `vless` 即可重新打开管理菜单。
+安装完成后，运行 `vless` 即可重新打开管理菜单。使用 systemd 时，分流规则默认每天在北京时间 04:00–05:00 自动更新一次。
