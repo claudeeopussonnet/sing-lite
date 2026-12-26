@@ -32,7 +32,7 @@ err()     { printf '\033[31m[错误]\033[0m %s\n' "$1"; }
 
 pause_menu() {
     echo ""
-    read -rp "按回车返回主菜单..." _ || true
+    read -rp "  按回车继续..." _ || true
 }
 
 # ============== root 权限检查 ==============
@@ -301,7 +301,7 @@ check_port_conflict() {
     if [[ -n "$conflict" ]]; then
         warn "本机端口 ${port} 已被其他服务占用（${conflict}）。"
         warn "添加转发后，该端口的外部流量将被转发，本地服务可能无法从外部访问。"
-        read -rp "是否仍要继续添加转发规则？[y/N]: " ans
+        read -rp "  是否仍要继续添加转发规则？ [y/N]: " ans
         if [[ ! "$ans" =~ ^[Yy]$ ]]; then
             return 1
         fi
@@ -777,7 +777,7 @@ do_diagnose() {
     echo ""
     load_rules
     if [[ ${#RULES[@]} -gt 0 ]]; then
-        read -rp "是否测试目标连通性？[y/N]: " test_conn
+        read -rp "  是否测试目标连通性？ [y/N]: " test_conn
         if [[ "$test_conn" =~ ^[Yy]$ ]]; then
             local rule lport dip dport
             for rule in "${RULES[@]}"; do
@@ -805,7 +805,7 @@ do_install() {
         echo ""
         warn "安装将清空所有已有 nftables 配置，由本脚本统一接管。"
         warn "已有的配置文件将被备份（重命名为 .bak）。"
-        read -rp "是否继续？[y/N]: " confirm
+        read -rp "  是否继续？ [y/N]: " confirm
         if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
             info "已取消，退出脚本。"
             exit 0
@@ -1000,7 +1000,7 @@ do_add() {
     echo ""
     echo "即将添加转发规则:"
     echo "  本机端口 ${lport} (tcp+udp) → ${dip}:${dport}"
-    read -rp "确认添加？[Y/n]: " confirm
+    read -rp "  确认添加？ [Y/n]: " confirm
     if [[ "$confirm" =~ ^[Nn]$ ]]; then
         info "已取消。"
         return
@@ -1076,7 +1076,7 @@ do_delete() {
 
     echo "即将删除转发规则:"
     echo "  本机端口 ${lport} (tcp+udp) → ${dip}:${dport}"
-    read -rp "确认删除？[Y/n]: " confirm
+    read -rp "  确认删除？ [Y/n]: " confirm
     if [[ "$confirm" =~ ^[Nn]$ ]]; then
         info "已取消。"
         return
@@ -1119,7 +1119,7 @@ do_clear_all() {
     fi
 
     warn "即将清空全部 ${#RULES[@]} 条转发规则！"
-    read -rp "确认清空？[y/N]: " confirm
+    read -rp "  确认清空？ [y/N]: " confirm
     if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
         info "已取消。"
         return
@@ -1152,21 +1152,21 @@ do_clear_all() {
 # ====================================================
 main_menu() {
     while true; do
-        echo ""
-        echo "========================================"
-        echo "   nftables 端口转发管理工具 v1.2"
-        echo "========================================"
+        printf '\n  ▸ nftables 端口转发管理工具 v1.2\n'
+        echo "  ──────────────────────────────────────────────────"
         show_runtime_status
-        echo "----------------------------------------"
+        echo "  ──────────────────────────────────────────────────"
+        echo "  ▪ 转发管理"
         echo "  [1]  安装 nftables"
         echo "  [2]  查看现有端口转发"
         echo "  [3]  新增端口转发"
         echo "  [4]  删除端口转发"
         echo "  [5]  一键清空所有转发"
-        echo "  [6]  诊断/自检"
-        echo "  [7]  退出"
-        echo "========================================"
-        read -rp "请选择操作 [1-7]: " choice || return 0
+        echo "  [6]  诊断与自检"
+        echo "  ──────────────────────────────────────────────────"
+        echo "  [0]  退出"
+        echo "  ──────────────────────────────────────────────────"
+        read -rp "  请选择: " choice || return 0
 
         case "$choice" in
             1) do_install ;;
@@ -1179,12 +1179,12 @@ main_menu() {
             4) do_delete ;;
             5) do_clear_all ;;
             6) do_diagnose ;;
-            7)
+            0|7)
                 info "再见！"
                 exit 0
                 ;;
             *)
-                err "无效选择，请输入 1-7。"
+                err "无效选择，请输入 0–6。"
                 ;;
         esac
     done

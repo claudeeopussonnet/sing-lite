@@ -300,3 +300,49 @@ for test_case in test_global_phases test_priority_within_global_phases test_defa
 done
 if [[ -n "$SUKKA_TEST_BINARY" ]]; then printf 'official compile/check: %s\n' "$SUKKA_TEST_BINARY"; else printf 'SKIP official compile/check: set SING_TEST_SINGBOX_BIN to an official binary\n'; fi
 [[ "$failures" == 0 ]]
+
+# Forced refresh uses isolated downloads even while the live cache is fresh.
+(
+    printf '%s\n' '{"route":{"rule_set":[{"type":"local","tag":"skk-non-ip-ai"},{"type":"local","tag":"yuu-ip-twitter"}]}}' >"$CFG/singbox.json"
+    validate_singbox_config() { [[ "${reject:-false}" == false ]]; }
+    _shared_routing_ready() { return 0; }
+    svc() {
+        [[ "$2" == sing-singbox ]] || fail 'wrong service'
+        if [[ "$1" == status ]]; then [[ "$mock_running" == true ]]; return; fi
+        echo "$1" >>"$TEST_TMP/restarts"
+        if [[ "${fail_once:-false}" == true ]]; then fail_once=false; return 1; fi
+        return 0
+    }
+    mock_running=false
+    : >"$TEST_TMP/restarts"
+    _refresh_rules singbox
+    mock_running=true
+    : >"$SUKKA_TEST_DOWNLOADS"
+    _run_rule_updates
+    [[ ! -s "$TEST_TMP/restarts" && $(wc -l <"$SUKKA_TEST_DOWNLOADS") == 2 ]]
+    _show_rule_status singbox >"$TEST_TMP/status"
+    grep -q 'Yuu.*正常' "$TEST_TMP/status"
+    grep -q 'Sukka.*正常' "$TEST_TMP/status"
+    cp -r "$CFG/ruleset" "$TEST_TMP/before-srs"
+    cp -r "$CFG/ruleset-src" "$TEST_TMP/before-json"
+    echo '{"version":2,"rules":[{"domain":["new.example"]}]}' >"$SUKKA_TEST_FIXTURES/non_ip/ai.json"
+    for mode in download check restart; do
+        export SUKKA_TEST_DOWNLOAD_MODE=valid
+        reject=false; fail_once=false
+        case "$mode" in
+            download) export SUKKA_TEST_DOWNLOAD_MODE=failed ;;
+            check) reject=true ;;
+            restart) fail_once=true ;;
+        esac
+        if _refresh_rules singbox; then fail "accepted $mode failure"; fi
+        diff -r "$TEST_TMP/before-srs" "$CFG/ruleset"
+        diff -r "$TEST_TMP/before-json" "$CFG/ruleset-src"
+        grep -q 失败 "$CFG/singbox-rules.status"
+    done
+    [[ $(wc -l <"$TEST_TMP/restarts") == 2 ]]
+    fail_once=false
+    _refresh_rules singbox
+    [[ $(wc -l <"$TEST_TMP/restarts") == 3 ]]
+    grep -q 成功 "$CFG/singbox-rules.status"
+    echo 'ok - forced refresh, status, unchanged and stopped service, rollback'
+)

@@ -30,14 +30,14 @@ printf 'prefer_ipv6\n' >"$CFG/direct_ip_version"
 
 show_routing_status singbox >"$TEST_TMP/singbox-status"
 show_routing_status xray >"$TEST_TMP/xray-status"
-assert_text '直连: 优先 IPv6' "$TEST_TMP/singbox-status"
+assert_text '直连出口    优先 IPv6' "$TEST_TMP/singbox-status"
 assert_text '1. YouTube → 直连' "$TEST_TMP/singbox-status"
 assert_text '2. Google → SB-Node' "$TEST_TMP/singbox-status"
-assert_text '3. X → WARP [仅 IPv6]' "$TEST_TMP/singbox-status"
+assert_text '3. X（Twitter） → WARP [仅 IPv6]' "$TEST_TMP/singbox-status"
 assert_text '4. 广告屏蔽 → 拦截' "$TEST_TMP/singbox-status"
 assert_absent 'Verizon' "$TEST_TMP/singbox-status"
 assert_absent '[ALL]' "$TEST_TMP/singbox-status"
-assert_text '直连: 系统默认' "$TEST_TMP/xray-status"
+assert_text '直连出口    系统默认' "$TEST_TMP/xray-status"
 assert_text '1. AI → Verizon' "$TEST_TMP/xray-status"
 assert_absent 'SB-Node' "$TEST_TMP/xray-status"
 assert_absent 'chain:' "$TEST_TMP/xray-status"
@@ -59,10 +59,11 @@ printf 'ok - routing status isolates cores and uses common readable labels\n'
     configure_xray_routing_rules() { printf 'rules:xray\n' >>"$TEST_TMP/actions"; }
     test_routing() { printf 'check:%s\n' "$1" >>"$TEST_TMP/actions"; }
     show_runtime_config() { printf 'view:%s\n' "$1" >>"$TEST_TMP/actions"; }
+    _manage_rule_updates() { printf 'assets:%s\n' "$1" >>"$TEST_TMP/actions"; }
     _manage_routing_options() { printf 'more:%s\n' "$1" >>"$TEST_TMP/actions"; }
     # Unsupported options cannot dispatch; cancelling a switch keeps Xray active.
-    manage_routing <<< $'2\n1\n2\n3\n4\n5\n6\n9\n0\n4\n9\n1\n3\n4\n5\n6\n0' >"$TEST_TMP/dual-menu"
-    [[ "$(cat "$TEST_TMP/actions")" == $'warp:xray\nchain:xray\nrules:xray\ncheck:xray\nview:xray\ncheck:xray\nrules:singbox\ncheck:singbox\nview:singbox\nmore:singbox' ]] || fail 'active core lost during menu navigation'
+    manage_routing <<< $'2\n1\n2\n3\n4\n5\n6\n7\n9\n0\n5\n9\n1\n3\n4\n5\n6\n7\n0' >"$TEST_TMP/dual-menu"
+    [[ "$(cat "$TEST_TMP/actions")" == $'warp:xray\nchain:xray\nrules:xray\nassets:xray\ncheck:xray\nview:xray\ncheck:xray\nrules:singbox\nassets:singbox\ncheck:singbox\nview:singbox\nmore:singbox' ]] || fail 'active core lost during menu navigation'
     assert_text '分流管理 · Xray' "$TEST_TMP/dual-menu"
     assert_text '分流管理 · sing-box' "$TEST_TMP/dual-menu"
     assert_text '[9] 切换内核' "$TEST_TMP/dual-menu"
@@ -73,13 +74,13 @@ printf 'ok - routing status isolates cores and uses common readable labels\n'
         if [[ "$core" == xray ]]; then rewrite_db '.singbox={}'
         else rewrite_db '.xray={}'; fi
         : >"$TEST_TMP/actions"
-        manage_routing <<< $'3\n4\n5\n9\n0' >"$TEST_TMP/single-$core"
-        [[ "$(cat "$TEST_TMP/actions")" == "rules:$core"$'\n'"check:$core"$'\n'"view:$core" ]] || fail "single-core $core dispatch"
+        manage_routing <<< $'3\n4\n5\n6\n9\n0' >"$TEST_TMP/single-$core"
+        [[ "$(cat "$TEST_TMP/actions")" == "rules:$core"$'\n'"assets:$core"$'\n'"check:$core"$'\n'"view:$core" ]] || fail "single-core $core dispatch"
         assert_absent '选择分流内核' "$TEST_TMP/single-$core"
         assert_absent '[9]' "$TEST_TMP/single-$core"
     done
     assert_absent '更多设置' "$TEST_TMP/single-xray"
-    assert_text '[6] 更多设置' "$TEST_TMP/single-singbox"
+    assert_text '[7] 更多设置' "$TEST_TMP/single-singbox"
     cp "$TEST_TMP/original-db" "$DB_FILE"
     if manage_routing <<<0 >"$TEST_TMP/cancel"; then :; fi
     assert_absent '分流管理 ·' "$TEST_TMP/cancel"

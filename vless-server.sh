@@ -9,7 +9,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
     if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
         echo "用法: $0 [update | 选项]"
         echo "命令: update [--force]"
-        echo "选项: --update-dev, --tg-bot-poll, --check-expire, --setup-expire-cron, --help"
+        echo "选项: --update-dev, --tg-bot-poll, --update-rules, --check-expire, --setup-expire-cron, --help"
         echo "运行功能需要 Bash 4.1 或更高版本。"
         if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
             return 0
@@ -23,7 +23,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
     exit 1
 fi
 #═══════════════════════════════════════════════════════════════════════════════
-#  sing-lite v1.2.5 [服务端]
+#  sing-lite v1.2.6 [服务端]
 #  官方 sing-box、Xray 与 Surge 原厂 Snell v5/v6。
 #  配置目录 /etc/sing-lite，快捷命令 vless。
 #  适配: Alpine/Debian/Ubuntu/CentOS
@@ -34,7 +34,7 @@ fi
 #  作者地址:https://docs.vaiox.de/
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="1.2.5"
+readonly VERSION="1.2.6"
 readonly AUTHOR="Zyx0rx"
 readonly REPO_URL="https://github.com/claudeeopussonnet/sing-lite"
 readonly SCRIPT_REPO="claudeeopussonnet/sing-lite"
@@ -2885,7 +2885,11 @@ _item() {
     if [[ "$mode" == none ]]; then
         printf '  ' >&2
         _menu_badge "$key" >&2
-        printf ' %b\n' "$label" >&2
+        local style
+        for style in "$D" "$G" "$Y" "$R" "$C" "$M" "$B" "$W" "$BOLD" "$NC"; do
+            label=${label//"$style"/}
+        done
+        printf ' %s\n' "$label" >&2
         return 0
     fi
     if [[ "$key" == "0" ]]; then
@@ -2901,6 +2905,46 @@ _item() {
     _menu_badge "$key" >&2
     printf '%b %b\n' "$NC" "$label" >&2
 }
+_menu_clear() {
+    [[ ! -t 2 ]] || clear >&2
+}
+
+_menu_header() {
+    _menu_clear
+    _section "$1"
+    _line
+}
+
+_menu_footer() {
+    _line
+    _item 0 "${1:-返回}"
+    _line
+}
+
+# 直接写入调用者的变量，保留 read 的 EOF 状态和空输入语义。
+_menu_prompt() {
+    local menu_input
+    while true; do
+        read -rp "  请选择${2:+ [默认 $2]}: " menu_input || return 1
+        if [[ -z "${3:-}" || "${menu_input:-${2:-}}" =~ $3 ]]; then
+            printf -v "$1" '%s' "$menu_input"
+            return 0
+        fi
+        _err "无效选择"
+    done
+}
+
+_menu_confirm() {
+    local menu_answer
+    while true; do
+        read -rp "  $2 [$3]: " menu_answer || return 1
+        case "$menu_answer" in
+            ""|[yYnN]) printf -v "$1" '%s' "$menu_answer"; return 0 ;;
+            *) _err "请输入 y 或 n" ;;
+        esac
+    done
+}
+
 _pause() { echo "" >&2; read -rp "  按回车继续..."; }
 
 # URL 解码函数 (处理 %XX 编码的中文等字符)
@@ -3598,14 +3642,14 @@ handle_existing_protocol() {
     done
     echo ""
 
-    echo -e "${YELLOW}请选择操作：${NC}"
-    echo -e "  ${G}$(_menu_badge "1")${NC} 添加新端口实例"
-    echo -e "  ${G}$(_menu_badge "2")${NC} 覆盖现有端口"
-    echo "  $(_menu_badge "0") 返回"
+    _group_label "端口操作"
+    _item "1" "添加新端口实例"
+    _item "2" "覆盖现有端口"
+    _menu_footer
     echo ""
 
     local choice
-    read -p "$(echo -e "  ${GREEN}请输入选项 [0-2]:${NC} ")" choice
+    _menu_prompt choice '' '^[0-2]$' || return 1
 
     case "$choice" in
         1)
@@ -3616,18 +3660,18 @@ handle_existing_protocol() {
             INSTALL_MODE="replace"
             # 选择要覆盖的端口
             echo ""
-            echo -e "${YELLOW}请选择要覆盖的端口：${NC}"
+            _group_label "选择要覆盖的端口"
             local port_array=($ports)
             local i=1
             for port in "${port_array[@]}"; do
-                echo -e "  ${G}$(_menu_badge "$i")${NC} 端口 ${G}$port${NC}"
+                _item "$i" "端口 ${G}$port${NC}"
                 ((i++))
             done
-            echo "  $(_menu_badge "0") 返回"
+            _menu_footer
             echo ""
 
             local port_choice
-            read -p "$(echo -e "  ${GREEN}请输入选项 [0-$((i-1))]:${NC} ")" port_choice
+            _menu_prompt port_choice || return 1
 
             if [[ "$port_choice" == "0" ]]; then
                 echo -e "${YELLOW}已取消，返回上级菜单${NC}"
@@ -4854,13 +4898,15 @@ _issue_cert_dns() {
     echo -e "  ${C}DNS-01 验证模式${NC}"
     _line >&2
     echo ""
-    echo -e "  ${Y}支持的 DNS 服务商：${NC}"
-    echo -e "  $(_menu_badge "1") Cloudflare"
-    echo -e "  $(_menu_badge "2") Aliyun (阿里云)"
-    echo -e "  $(_menu_badge "3") DNSPod (腾讯云)"
-    echo -e "  $(_menu_badge "4") 手动 DNS 验证"
+    _group_label "DNS 服务商"
+    _item "1" "Cloudflare"
+    _item "2" "Aliyun (阿里云)"
+    _item "3" "DNSPod (腾讯云)"
+    _item "4" "手动 DNS 验证"
     echo ""
-    read -rp "  请选择 DNS 服务商 [1-4]: " dns_choice
+    _menu_footer "取消"
+    _menu_prompt dns_choice '' '^[0-4]$' || return 2
+    [[ "$dns_choice" != 0 ]] || return 2
 
     local dns_api=""
 
@@ -5070,12 +5116,11 @@ get_acme_cert() {
     if ! check_domain_dns "$domain"; then
         _err "域名解析检查失败，无法申请 Let's Encrypt 证书"
         echo ""
-        echo -e "  ${Y}选项：${NC}"
-        echo -e "  $(_menu_badge "1") 使用自签证书 (安全性较低，易被识别)"
-        echo -e "  $(_menu_badge "2") 重新输入域名"
-        echo -e "  $(_menu_badge "3") 退出安装"
-        echo ""
-        read -rp "  请选择 [1-3]: " choice
+        _group_label "证书申请"
+        _item "1" "使用自签证书 (安全性较低，易被识别)"
+        _item "2" "重新输入域名"
+        _menu_footer "取消安装"
+        _menu_prompt choice 0 '^[0-3]$' || return 3
 
         case "$choice" in
             1)
@@ -5085,13 +5130,9 @@ get_acme_cert() {
             2)
                 return 2  # 返回特殊值，表示需要重新输入域名
                 ;;
-            3|"")
-                _info "已退出安装"
-                exit 0
-                ;;
-            *)
-                _err "无效选择，退出安装"
-                exit 0
+            0|3|"")
+                _info "已取消安装"
+                return 3
                 ;;
         esac
     fi
@@ -5104,12 +5145,11 @@ get_acme_cert() {
     echo -e "  • 域名: ${G}$domain${NC}"
     echo -e "  • 证书有效期: 90天 (自动续期)"
     echo ""
-    echo -e "  ${Y}请选择验证方式：${NC}"
-    echo -e "  $(_menu_badge "1") HTTP 验证 (需要80端口，推荐)"
-    echo -e "  $(_menu_badge "2") DNS 验证 (无需80端口，适合NAT/无公网IP)"
-    echo -e "  $(_menu_badge "3") 取消"
-    echo ""
-    read -rp "  请选择 [1-3]: " verify_method
+    _group_label "证书验证方式"
+    _item "1" "HTTP 验证 (需要80端口，推荐)"
+    _item "2" "DNS 验证 (无需80端口，适合NAT/无公网IP)"
+    _menu_footer "取消"
+    _menu_prompt verify_method 1 '^[0-3]$' || return 2
 
     case "$verify_method" in
         2)
@@ -5117,7 +5157,7 @@ get_acme_cert() {
             _issue_cert_dns "$domain" "$cert_dir" "$protocol"
             return $?
             ;;
-        3)
+        0|3)
             _info "已取消证书申请"
             return 2
             ;;
@@ -5221,13 +5261,13 @@ get_acme_cert() {
         echo ""
 
         # 给用户选择而不是自动回退
-        echo -e "  ${W}请选择操作：${NC}"
-        echo -e "  ${G}$(_menu_badge "1")${NC} 重试证书申请"
-        echo -e "  ${G}$(_menu_badge "2")${NC} 使用 DNS 验证模式 (需要 DNS API)"
-        echo -e "  ${G}$(_menu_badge "3")${NC} 使用自签名证书 (不推荐)"
-        echo -e "  ${G}$(_menu_badge "0")${NC} 取消安装"
+        _group_label "证书申请"
+        _item "1" "重试证书申请"
+        _item "2" "使用 DNS 验证模式 (需要 DNS API)"
+        _item "3" "使用自签名证书 (不推荐)"
+        _menu_footer "取消安装"
         echo ""
-        read -rp "  请选择 [0]: " cert_choice
+        _menu_prompt cert_choice 0 '^[0-3]$' || return 1
         cert_choice="${cert_choice:-0}"
 
         case "$cert_choice" in
@@ -5278,69 +5318,23 @@ ask_sni_config() {
         fi
     fi
 
-    echo "" >&2
-    _line >&2
-    echo -e "  ${W}SNI 配置${NC}" >&2
-
-    # 生成一个真正的随机 SNI（用于"更隐蔽"选项）
-    local random_sni=$(gen_sni)
-
-    # 如果有证书域名（自签名证书），询问是否使用
-    # 注意：自签名证书的域名没有实际意义，推荐使用随机 SNI
-    if [[ -n "$cert_domain" ]]; then
-        echo -e "  ${G}$(_menu_badge "1")${NC} 使用随机SNI (${G}$random_sni${NC}) - 推荐" >&2
-        echo -e "  ${G}$(_menu_badge "2")${NC} 自定义SNI" >&2
-        echo "" >&2
-
-        local sni_choice=""
-        while true; do
-            read -rp "  请选择 [1-2，默认 1]: " sni_choice
-
-            if [[ -z "$sni_choice" ]]; then
-                sni_choice="1"
-            fi
-
-            if [[ "$sni_choice" == "1" ]]; then
-                echo "$random_sni"
-                return 0
-            elif [[ "$sni_choice" == "2" ]]; then
-                break
-            else
-                _err "无效选择: $sni_choice" >&2
-                _warn "请输入 1 或 2" >&2
-            fi
-        done
-    else
-        # 没有证书域名时（如Reality协议），提供随机SNI和自定义选项
-        echo -e "  ${G}$(_menu_badge "1")${NC} 使用随机SNI (${G}$default_sni${NC}) - 推荐" >&2
-        echo -e "  ${G}$(_menu_badge "2")${NC} 自定义SNI" >&2
-        echo "" >&2
-
-        local sni_choice=""
-        while true; do
-            read -rp "  请选择 [1-2，默认 1]: " sni_choice
-
-            if [[ -z "$sni_choice" ]]; then
-                sni_choice="1"
-            fi
-
-            if [[ "$sni_choice" == "1" ]]; then
-                echo "$default_sni"
-                return 0
-            elif [[ "$sni_choice" == "2" ]]; then
-                break
-            else
-                _err "无效选择: $sni_choice" >&2
-                _warn "请输入 1 或 2" >&2
-            fi
-        done
-    fi
+    local sni_choice custom_sni suggested="$default_sni"
+    if [[ -n "$cert_domain" ]]; then suggested=$(gen_sni) || return 1; fi
+    _menu_header "SNI 配置"
+    _item 1 "使用推荐 SNI（$suggested）"
+    _item 2 "自定义 SNI"
+    _menu_footer "取消"
+    _menu_prompt sni_choice 1 '^[0-2]$' || return 1
+    case "${sni_choice:-1}" in
+        0) return 1 ;;
+        1) printf '%s\n' "$suggested"; return 0 ;;
+    esac
 
     # 自定义SNI输入
     while true; do
         echo "" >&2
         echo -e "  ${C}请输入自定义SNI域名 (回车使用随机SNI):${NC}" >&2
-        read -rp "  SNI: " custom_sni
+        read -rp "  SNI: " custom_sni || return 1
 
         if [[ -z "$custom_sni" ]]; then
             # 重新生成一个随机SNI
@@ -5379,41 +5373,20 @@ ask_cert_config() {
     fi
 
     # 所有提示信息输出到 stderr，避免污染返回值
-    echo "" >&2
-    _line >&2
-    echo -e "  ${W}证书配置模式${NC}" >&2
-    echo -e "  ${G}$(_menu_badge "1")${NC} 使用真实域名 (推荐 - 自动申请 Let's Encrypt 证书)" >&2
-    echo -e "  ${Y}$(_menu_badge "2")${NC} 无域名 (使用自签证书 - 安全性较低，易被识别)" >&2
-    echo "" >&2
-
-    local cert_mode=""
-    local domain=""
-    local use_acme=false
-
-    # 验证证书模式选择
-    while true; do
-        read -rp "  请选择 [1-2，默认 2]: " cert_mode
-
-        # 如果用户直接回车，使用默认选项 2
-        if [[ -z "$cert_mode" ]]; then
-            cert_mode="2"
-        fi
-
-        # 验证输入是否为有效选项
-        if [[ "$cert_mode" == "1" || "$cert_mode" == "2" ]]; then
-            break
-        else
-            _err "无效选择: $cert_mode" >&2
-            _warn "请输入 1 或 2" >&2
-        fi
-    done
+    _menu_header "证书配置模式"
+    _item 1 "使用真实域名（自动申请 Let's Encrypt 证书）"
+    _item 2 "使用自签证书（安全性较低，易被识别）"
+    _menu_footer "取消"
+    local cert_mode domain="" use_acme=false
+    _menu_prompt cert_mode 2 '^[0-2]$' || return 1
+    [[ "$cert_mode" != 0 ]] || return 1
 
     if [[ "$cert_mode" == "1" ]]; then
         # 域名输入循环，支持重新输入
         while true; do
             echo "" >&2
             echo -e "  ${C}提示: 域名必须已解析到本机 IP${NC}" >&2
-            read -rp "  请输入你的域名: " domain
+            read -rp "  请输入你的域名: " domain || return 1
 
             if [[ -z "$domain" ]]; then
                 _warn "域名不能为空，使用自签证书" >&2
@@ -5427,9 +5400,9 @@ ask_cert_config() {
                     _warn "域名格式示例: example.com 或 sub.example.com" >&2
                     continue
                 fi
-                local cert_result
-                get_acme_cert "$domain" "$protocol" >&2
-                cert_result=$?
+                local cert_result=0
+                get_acme_cert "$domain" "$protocol" >&2 || cert_result=$?
+                [[ "$cert_result" != 3 ]] || return 1
 
                 if [[ $cert_result -eq 0 ]]; then
                     # ACME 成功
@@ -6383,11 +6356,12 @@ _update_core_with_channel_select() {
     local name="$1" repo="$2" binary="$3" service="$4" installer="$5" choice channel version current
     current=$(_get_core_version "$binary") || return 1
     [[ "$current" != 未安装 ]] || { _err "核心尚未安装"; return 1; }
+    _menu_header "更新内核 · $name"
     _item 1 '当前稳定版'
     _item 2 '当前测试版'
     _item 3 "强制重装当前版本 ($current)"
-    _item 0 '返回'
-    read -rp '  请选择: ' choice || return 1
+    _menu_footer
+    _menu_prompt choice '' '^[0-3]$' || return 1
     case "$choice" in
         1) channel=stable ;;
         2) channel=prerelease ;;
@@ -6416,9 +6390,7 @@ update_core_menu() {
     local choice binary i bin_path
     local -a installed=()
     while true; do
-        _header
-        _section "核心版本管理"
-        _line
+        _menu_header "核心版本管理"
         _show_core_versions
         _line
         installed=(); i=1
@@ -6429,9 +6401,8 @@ update_core_menu() {
             _item "$i" "更新 $binary"
             i=$((i+1))
         done
-        _item 0 返回
-        _line
-        read -rp '  请选择: ' choice || return
+        _menu_footer
+        _menu_prompt choice || return
         [[ "$choice" != 0 ]] || return
         if [[ "$choice" =~ ^[1-9][0-9]*$ ]] && ((choice <= ${#installed[@]})); then
             binary="${installed[choice-1]}"
@@ -6551,15 +6522,16 @@ _singbox_sukka_ai_cache_valid() {
 _build_singbox_sukka_ruleset() (
     local tag="$1" sources source_path output_path tmp_source tmp_output status
     sources=$(_singbox_ruleset_source_url "$tag") || return 1
-    source_path=$(_singbox_ruleset_source_path "$tag")
-    output_path=$(_singbox_ruleset_path "$tag")
-    mkdir -p "$CFG/ruleset" "$CFG/ruleset-src" || return 1
-    tmp_source=$(mktemp "$CFG/ruleset-src/.${tag}.XXXXXX") || return 1
+    local root="${2:-$CFG}"
+    source_path="$root/ruleset-src/$tag.json"
+    output_path="$root/ruleset/$tag.srs"
+    mkdir -p "$root/ruleset" "$root/ruleset-src" || return 1
+    tmp_source=$(mktemp "$root/ruleset-src/.${tag}.XXXXXX") || return 1
     tmp_output=''
     trap 'rm -f "$tmp_source" "$tmp_output"' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    tmp_output=$(mktemp "$CFG/ruleset/.${tag}.XXXXXX") || return 1
+    tmp_output=$(mktemp "$root/ruleset/.${tag}.XXXXXX") || return 1
     python3 - "$tmp_source" "$(_singbox_sukka_normalize_tag "$tag")" "$sources" <<'PY'
 import json, subprocess, sys
 from pathlib import Path
@@ -6587,6 +6559,7 @@ PY
         mv -f "$tmp_source" "$source_path" && mv -f "$tmp_output" "$output_path"
         return $?
     fi
+    [[ "$root" == "$CFG" ]] || return 1
     if _singbox_sukka_ai_cache_valid "$tag" && [[ -s "$source_path" ]]; then
         _warn "更新规则集失败，继续使用有效缓存: $tag" >&2
         return 0
@@ -7698,7 +7671,7 @@ configure_xray_vless() {
         _is_valid_domain_or_ip "$target_host" && _is_valid_port "$target_port" || { _err '回落目标格式应为 host:port'; return 1; }
         record=$(jq --argjson keys "$keys" --arg sni "$sni" --arg sid "$(gen_sid)" --arg dest "$dest" \
             '. + $keys + {sni:$sni,short_id:$sid,dest:$dest}' <<<"$record") || return 1
-        read -rp '  启用 VLESS Encryption? (支持 Surge 导出) [y/N]: ' choice || return 1
+        _menu_confirm choice "启用 VLESS Encryption？ (支持 Surge 导出)" y/N || return 1
     else
         choice=y
     fi
@@ -7711,14 +7684,8 @@ configure_xray_vless() {
         '. + {encryption:$encryption,decryption:$decryption}' <<<"$record") || return 1
     if [[ "$protocol" == vless-enc ]]; then
         _info 'Vision 可优化内层 TLS 1.3 流量，不启用外层 TLS。'
-        while true; do
-            read -rp '  启用 Vision 流控? [y/N]: ' choice || return 1
-            case "$choice" in
-                y|Y) flow=xtls-rprx-vision; break ;;
-                n|N|'') break ;;
-                *) _err '请输入 y 或 n' ;;
-            esac
-        done
+        _menu_confirm choice "启用 Vision 流控？" y/N || return 1
+        if [[ "$choice" =~ ^[yY]$ ]]; then flow=xtls-rprx-vision; fi
         record=$(jq --arg flow "$flow" '. + {flow:$flow}' <<<"$record") || return 1
     fi
     if [[ "$transport" == xhttp ]]; then
@@ -7914,18 +7881,16 @@ configure_anytls_certificate() {
     mkdir -p "$CFG/certs"
 
     while true; do
-        echo ""
-        _line
-        echo -e "  ${W}AnyTLS TLS 证书配置${NC}"
-        _line
-        echo -e "  ${G}$(_menu_badge "1")${NC} 使用已有证书 (${CFG}/certs/server.crt)"
-        echo -e "  ${G}$(_menu_badge "2")${NC} 使用域名申请 Let's Encrypt 证书"
-        echo -e "  ${G}$(_menu_badge "3")${NC} 使用自签证书"
-        echo ""
-        read -rp "  请选择 [1-3，默认 3.自签证书]: " cert_choice
+        _menu_header "TLS 证书配置"
+        _item "1" "使用已有证书 (${CFG}/certs/server.crt)"
+        _item "2" "使用域名申请 Let's Encrypt 证书"
+        _item "3" "使用自签证书"
+        _menu_footer "取消"
+        _menu_prompt cert_choice 3 '^[0-3]$' || return 1
         cert_choice="${cert_choice:-3}"
 
         case "$cert_choice" in
+            0) return 1 ;;
             1)
                 if [[ ! -s "$CFG/certs/server.crt" || ! -s "$CFG/certs/server.key" ]]; then
                     _warn "未找到已有证书或私钥，请重新选择"
@@ -7958,7 +7923,7 @@ configure_anytls_certificate() {
                 echo -e "  ${Y}提示：域名必须已解析到本机公网 IP，且 80/443 端口满足证书签发要求${NC}"
                 local domain=""
                 while true; do
-                    read -rp "  请输入申请证书的域名: " domain
+                    read -rp "  请输入申请证书的域名: " domain || return 1
                     _is_valid_dns_name "$domain" && break
                     _warn "域名格式无效"
                 done
@@ -7973,6 +7938,9 @@ configure_anytls_certificate() {
                     ANYTLS_CERT_SNI="$domain"
                     _ok "真实证书申请成功，SNI: $domain"
                     return 0
+                elif [[ $? == 3 ]]; then
+                    rm -f "$CFG/.nginx_port_tmp"
+                    return 1
                 fi
                 rm -f "$CFG/.nginx_port_tmp"
                 _warn "证书申请失败，请重新选择证书方式"
@@ -9179,6 +9147,16 @@ _apply_xray_config_locked() {
         rm -rf "$snapshot"
         return 1
     fi
+    if [[ "${scheduled_rules:-false}" == true && "$action" == routing && -n "$XRAY_RULES_PREPARED" ]] &&
+       cmp -s "$XRAY_RULES_PREPARED/geosite.dat" "$CFG/xray-rules/geosite.dat" &&
+       cmp -s "$XRAY_RULES_PREPARED/geoip.dat" "$CFG/xray-rules/geoip.dat" &&
+       _validate_xray_rules "$CFG/xray-rules" "$(_lite_xray_binary)"; then
+        local result=0
+        _replace_xray_file "$XRAY_RULES_PREPARED/release.json" "$CFG/xray-rules/release.json" || result=1
+        _discard_xray_rules "$XRAY_RULES_PREPARED"
+        rm -rf "$snapshot"
+        return "$result"
+    fi
     remaining=$(jq '[.xray | to_entries[] | select(.key == "vless" or .key == "vless-xhttp" or .key == "vless-enc") |
         .value | if type == "array" then .[] else . end] | length' "$snapshot/next-db.json") || { rm -rf "$snapshot"; return 1; }
     if { [[ "$action" == rebuild ]] || { chmod 600 "$snapshot/next-db.json" && mv -f "$snapshot/next-db.json" "$DB_FILE"; }; } &&
@@ -9234,6 +9212,16 @@ _apply_xray_config_locked() {
     fi
     if [[ "$success" == true ]]; then
         if [[ "$action" == add || "$action" == replace ]]; then unset INSTALL_MODE REPLACE_PORT; fi
+        if [[ "${scheduled_rules:-false}" == true && -f "$snapshot/rules-link" && -n "$XRAY_RULES_PREPARED" ]]; then
+            # 仅在事务成功后回收上一次下载的 DAT，避免每日刷新累积大文件。
+            local previous
+            previous=$(cat "$snapshot/rules-link")
+            if [[ "${previous%/*}" == "$CFG" && "${previous##*/}" =~ ^\.xray-rules\.[a-zA-Z0-9]{6}$ && ! -L "$previous" &&
+                  "$(readlink "$CFG/xray-rules")" == "$XRAY_RULES_PREPARED" && "$previous" != "$XRAY_RULES_PREPARED" ]]; then
+                rm -f "$previous"/{geoip.dat,geosite.dat,geoip.dat.sha256sum,geosite.dat.sha256sum,release.json}
+                rmdir "$previous" 2>/dev/null || true
+            fi
+        fi
         rm -rf "$snapshot"
         return 0
     fi
@@ -9844,15 +9832,13 @@ show_runtime_config() {
 view_runtime_config_menu() {
     local choice
     while true; do
-        _header
-        printf '  查看运行配置文件\n'
-        _line
-        _item "1" "Sing-box 完整配置"
+        _menu_header "查看运行配置文件"
+        _item "1" "sing-box 完整配置"
         _item "2" "官方 Snell v5 配置"
         _item "3" "官方 Snell v6 配置"
         _item "4" "Xray 完整配置"
-        _item "0" "返回"
-        read -rp "  请选择: " choice || return
+        _menu_footer
+        _menu_prompt choice || return
         case "$choice" in
             1) show_runtime_config singbox; _pause ;;
             2) show_runtime_config snell-v5-official; _pause ;;
@@ -10098,6 +10084,7 @@ create_shortcut() (
 
     _sync_shortcut_links "$system_script" || return 1
     _ok "快捷命令已创建: vless"
+    _ensure_default_rule_timer
 )
 
 remove_shortcut() {
@@ -10988,7 +10975,7 @@ _get_warp_official_ip() {
         _item "2" "跳过 (连接已建立，可能是 API 问题)"
         _item "3" "放弃配置"
         _line
-        read -rp "  请选择: " ip_choice
+        _menu_prompt ip_choice || return 1
         ip_choice=$(echo "$ip_choice" | tr -d ' \t')
 
         case "$ip_choice" in
@@ -11508,7 +11495,7 @@ _select_outbound() {
     local check_mode="${2:-check_latency}"
     if [[ "$check_mode" == no_check ]]; then
         local ROUTING_SELECTED_OUTBOUND=''
-        _select_routing_outbound singbox >&2 || return 1
+        _select_routing_outbound singbox "${3:-}" >&2 || return 1
         printf '%s\n' "$ROUTING_SELECTED_OUTBOUND"
         return 0
     fi
@@ -11633,25 +11620,23 @@ _select_outbound() {
         local display_addr=$(_format_server_port "$server" "$port")
 
         if [[ "$name" == "直连 (本机出口)" ]]; then
-            echo -e "  ${G}$(_menu_badge "${display_idx}")${NC} ${C}直连${NC} ${D}(本机 IP 出口)${NC}" >&2
+            _item "${display_idx}" "${C}直连${NC} ${D}(本机 IP 出口)${NC}"
         elif [[ "$name" == "WARP" ]]; then
-            echo -e "  ${G}$(_menu_badge "${display_idx}")${NC} WARP" >&2
+            _item "${display_idx}" "WARP"
         elif [[ "$type" == "balancer" ]]; then
             # server 字段存储的是策略，port 字段存储的是节点数量
-            echo -e "  ${G}$(_menu_badge "${display_idx}")${NC} ${name} ${D}(负载均衡: ${server}, ${port})${NC}" >&2
+            _item "${display_idx}" "${name} ${D}(负载均衡: ${server}, ${port})${NC}"
         elif [[ -n "$latency_badge" ]]; then
-            echo -e "  ${G}$(_menu_badge "${display_idx}")${NC} ${latency_badge} ${name} ${D}(${type})${NC} ${D}${display_addr}${NC}" >&2
+            _item "${display_idx}" "${latency_badge} ${name} ${D}(${type})${NC} ${D}${display_addr}${NC}"
         else
-            echo -e "  ${G}$(_menu_badge "${display_idx}")${NC} ${name} ${D}(${type})${NC}" >&2
+            _item "${display_idx}" "${name} ${D}(${type})${NC}"
         fi
         ((display_idx++))
     done < <(printf '%s\n' "${sort_data[@]}" | sort -t'|' -k1 -n)
 
     # 返回选项
-    echo -e "  ${G}$(_menu_badge "0")${NC} 返回" >&2
-
-    _line >&2
-    read -rp "  $prompt [1]: " choice
+    _menu_footer
+    read -rp "  $prompt [默认 1]: " choice || return 1
     choice=${choice:-1}
 
     # 输入 0 返回
@@ -11885,23 +11870,11 @@ _routing_core_name() {
 
 _routing_header() {
     local title="$1" core="${2-${ROUTING_ACTIVE_CORE:-}}" name
-    [[ ! -t 1 ]] || clear
-    if _ui_tty_stdout; then
-        printf '\n  %b▸%b %b%s%b' "$C" "$NC" "$W" "$title" "$NC"
-        if [[ -n "$core" ]]; then
-            name=$(_routing_core_name "$core") || return 1
-            printf ' %b·%b %b%s%b' "$D" "$NC" "$M" "$name" "$NC"
-        fi
-        printf '\n'
-    else
-        printf '\n  %s' "$title"
-        if [[ -n "$core" ]]; then
-            name=$(_routing_core_name "$core") || return 1
-            printf ' · %s' "$name"
-        fi
-        printf '\n'
+    if [[ -n "$core" ]]; then
+        name=$(_routing_core_name "$core") || return 1
+        title+=" · $name"
     fi
-    _line
+    _menu_header "$title" 2>&1
 }
 
 _routing_rules_for_core() {
@@ -11920,7 +11893,7 @@ _show_routing_rules() {
         def name:
             if .type == "custom" then
                 "自定义" + (if (.domains // "") != "" then " (" + (.domains[:40]) + ")" else "" end)
-            else {ai:"AI", "singbox-ai":"AI", youtube:"YouTube", twitter:"X", google:"Google", cn:"国内流量",
+            else {ai:"AI", "singbox-ai":"AI", youtube:"YouTube", twitter:"X（Twitter）", google:"Google", cn:"国内流量",
                 stream:"Stream", "stream-jp":"Stream JP", ads:"广告屏蔽", all:"所有流量",
                 "restrict-cn":"国内流量", "restrict-btpt":"旧版 BT/PT"}[.type] // .type end;
         def outbound:
@@ -11961,8 +11934,8 @@ _select_routing_core() {
         _routing_header "选择分流内核" ''
         _item 1 "sing-box"
         _item 2 "Xray"
-        _item 0 "返回"
-        read -rp "  请选择: " choice || return 1
+        _menu_footer
+        _menu_prompt choice '' '^[0-2]$' || return 1
         case "$choice" in
             1) ROUTING_SELECTED_CORE=singbox ;;
             2) ROUTING_SELECTED_CORE=xray ;;
@@ -11980,9 +11953,7 @@ _select_routing_core() {
 
 show_routing_status() {
     local core="${1:-${ROUTING_ACTIVE_CORE:-singbox}}" warp_st node_count direct_display="系统默认" direct_ip_version
-    local tty=false
     _routing_core_name "$core" >/dev/null || return 1
-    _ui_tty_stdout && tty=true
     if [[ "$core" == singbox ]]; then
         direct_ip_version=as_is
         [[ ! -f "$CFG/direct_ip_version" ]] || IFS= read -r direct_ip_version <"$CFG/direct_ip_version" || return 1
@@ -12003,16 +11974,15 @@ show_routing_status() {
         configured) warp_label="已配置"; warp_color="$C" ;;
     esac
     node_count=$(jq -r '(.chain_proxy.nodes // []) | length' "$DB_FILE" 2>/dev/null) || return 1
-    if [[ "$tty" == true ]]; then
-        printf '  %b直连:%b %b%s%b\n' "$D" "$NC" "$W" "$direct_display" "$NC"
-        printf '  %bWARP:%b %b%s%b\n' "$D" "$NC" "$warp_color" "$warp_label" "$NC"
-        printf '  %b链式节点:%b %b%s 个%b\n' "$D" "$NC" "$C" "$node_count" "$NC"
-    else
-        printf '  直连: %s\n' "$direct_display"
-        printf '  WARP: %s\n' "$warp_label"
-        printf '  链式节点: %s 个\n' "$node_count"
-    fi
+    _group_label "当前状态"
+    _menu_status 直连出口 "$direct_display" "$W"
+    _menu_status "WARP状态" "$warp_label" "$warp_color"
+    _menu_status 链式节点 "$node_count 个" "$C"
+    if _rule_timer_enabled; then _menu_status 自动更新 已开启 "$G"
+    elif [[ "$DISTRO" == alpine ]]; then _menu_status 自动更新 仅支持手动更新 "$Y"
+    else _menu_status 自动更新 已关闭 "$Y"; fi
     _line
+    _group_label "当前规则"
     _show_routing_rules "$core" || return 1
     _line
 }
@@ -12107,9 +12077,7 @@ disable_access_restriction() {
 }
 
 show_access_restriction_status() {
-    _header
-    echo -e "  ${W}访问限制状态${NC}"
-    _line
+    _menu_header "访问限制状态"
     local rules=$(db_get_routing_rules)
     local cn_enabled="否" bt_enabled="否"
     echo "$rules" | jq -e '.[] | select(
@@ -12159,15 +12127,13 @@ show_access_restriction_status() {
 }
 
 enable_access_restriction() {
-    _header
-    echo -e "  ${W}启用回国限制${NC}"
-    _line
+    _menu_header "启用回国限制"
     echo -e "  ${D}将写入以下预设拦截规则:${NC}"
     echo -e "  • ${ACCESS_RESTRICT_CN_DOMAINS} -> block"
     echo -e "  ${D}BT/PT 暂无专用规则源，不支持新增启用${NC}"
     echo -e "  ${D}全局按 site（含 domainset）→ non_ip → ip 匹配，所有流量始终最后；手动优先级仅作用于阶段内部${NC}"
     echo ""
-    read -rp "  确认启用? [Y/n]: " confirm
+    _menu_confirm confirm "确认启用？" Y/n || return 1
     [[ "$confirm" =~ ^[nN]$ ]] && return 0
     local previous_rules
     previous_rules=$(db_get_routing_rules) || return 1
@@ -12203,9 +12169,8 @@ manage_access_restrictions() {
         echo -e "  ${D}BT/PT 暂无专用规则源，不支持新增启用${NC}"
         _item "1" "$access_action"
         _item "2" "查看当前限制状态"
-        _item "0" "返回"
-        _line
-        read -rp "  请选择: " choice
+        _menu_footer
+        _menu_prompt choice || return 1
         case "$choice" in
             1)
                 if access_restriction_enabled; then
@@ -12240,13 +12205,19 @@ _select_routing_outbound() {
     ROUTING_SELECTED_OUTBOUND=''
     _routing_core_name "$core" >/dev/null || return 1
     _routing_header "选择出口" "$core"
+    if [[ -n "${2:-}" ]]; then
+        _menu_status 当前分类 "$(_rule_category "$2")"
+        _line
+    fi
     _item 1 "直连"
     _item 2 "拦截"
     _item 3 "WARP"
     _item 4 "链式节点"
     [[ "$core" != singbox ]] || _item 5 "负载均衡组"
-    _item 0 "返回"
-    read -rp "  选择出口: " choice || return 1
+    _menu_footer
+    local allowed='^[0-4]$'
+    [[ "$core" != singbox ]] || allowed='^[0-5]$'
+    _menu_prompt choice '' "$allowed" || return 1
     case "$choice" in
         1) ROUTING_SELECTED_OUTBOUND=direct ;;
         2) ROUTING_SELECTED_OUTBOUND=block ;;
@@ -12285,8 +12256,8 @@ _select_routing_outbound() {
                 _item "$index" "$label"
                 index=$((index+1))
             done < <(jq -c '.[]' <<<"$entries")
-            _item 0 "返回"
-            read -rp "  请选择（0 返回）: " index || return 1
+            _menu_footer
+            _menu_prompt index || return 1
             [[ "$index" != 0 ]] || return 1
             if [[ ! "$index" =~ ^[1-9][0-9]{0,8}$ ]] || (( index > count )); then
                 _err "无效出口编号"
@@ -12302,7 +12273,7 @@ _select_routing_outbound() {
 _select_xray_outbound() {
     local ROUTING_SELECTED_OUTBOUND=''
     XRAY_SELECTED_OUTBOUND=''
-    _select_routing_outbound xray || return 1
+    _select_routing_outbound xray "${1:-}" || return 1
     XRAY_SELECTED_OUTBOUND="$ROUTING_SELECTED_OUTBOUND"
 }
 
@@ -12326,14 +12297,16 @@ _set_xray_routing_rule() {
         XRAY_SELECTED_OUTBOUND="chain:$chain_node"
         printf '  出口: %s\n' "$chain_node"
     fi
+    _group_label "服务分类"
     _item 1 "AI"
     _item 2 "YouTube"
-    _item 3 "X"
+    _item 3 "X（Twitter）"
     _item 4 "Google"
     _item 5 "国内流量"
+    _group_label "其他规则"
     _item c "自定义域名"
-    _item 0 "返回"
-    read -rp "  选择分类: " category || return
+    _menu_footer
+    _menu_prompt category '' '^[0-5cC]$' || return
     case "$category" in
         1) category=ai ;; 2) category=youtube ;; 3) category=twitter ;;
         4) category=google ;; 5) category=cn ;;
@@ -12352,7 +12325,7 @@ _set_xray_routing_rule() {
         *) return 0 ;;
     esac
     if [[ -z "$chain_node" ]]; then
-        _select_xray_outbound || { _pause; return; }
+        _select_xray_outbound "$category" || { _pause; return; }
     fi
     next=$(jq --arg type "$category" --arg domains "$custom_domains" --arg outbound "$XRAY_SELECTED_OUTBOUND" '
         def rank($t): ["ai","youtube","twitter","google","cn"] | index($t);
@@ -12370,6 +12343,309 @@ _set_xray_routing_rule() {
     _pause
 }
 
+# 仅刷新当前配置实际使用的资源，不改写分流顺序。
+_active_rule_tags() {
+    local core="$1"
+    [[ -s "$CFG/$core.json" ]] || return 0
+    if [[ "$core" == singbox ]]; then
+        jq -r '[.route.rule_set[]? | select(.type == "local") | .tag] | unique[]' "$CFG/singbox.json"
+    else
+        local rules
+        rules=$(db_get_xray_routing_rules) || return 1
+        jq -r '[.[] | select(.type != "custom") | .type] | unique[]' <<<"$rules"
+    fi
+}
+
+_restore_singbox_assets() {
+    local file failed=false
+    for file in "${files[@]}"; do
+        if [[ -f "$work/old/$file" ]]; then
+            mv -f "$work/old/$file" "$CFG/$file" || failed=true
+        else
+            rm -f "$CFG/$file" || failed=true
+        fi
+    done
+    if [[ "$attempted" == true ]]; then
+        svc restart sing-singbox && _shared_routing_ready singbox || failed=true
+    fi
+    [[ "$failed" == false ]]
+}
+
+_refresh_singbox_locked() (
+    local tags tag work file changed=false running=false attempted=false committing=false
+    local -a files=()
+    tags=$(_active_rule_tags singbox) || return 1
+    [[ -n "$tags" ]] || { _info "sing-box 未引用本地规则集"; return 0; }
+    work=$(mktemp -d "$CFG/.rule-update.XXXXXX") || return 1
+    trap 'if [[ "$committing" == true ]] && ! _restore_singbox_assets; then
+              _err "规则回滚失败，保留快照 $work"
+          else
+              rm -rf "$work"
+          fi' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    mkdir -p "$work/old/ruleset" "$work/old/ruleset-src" "$CFG/ruleset" "$CFG/ruleset-src" || return 1
+    while IFS= read -r tag; do
+        [[ "$tag" =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
+        _build_singbox_sukka_ruleset "$tag" "$work" || { _err "下载或编译失败 $tag"; return 1; }
+        files+=("ruleset/$tag.srs" "ruleset-src/$tag.json")
+        cmp -s "$work/ruleset/$tag.srs" "$CFG/ruleset/$tag.srs" || changed=true
+    done <<<"$tags"
+    for file in "${files[@]}"; do
+        if [[ -e "$CFG/$file" ]]; then cp -p "$CFG/$file" "$work/old/$file" || return 1; fi
+    done
+    if [[ "$changed" == true ]] && svc status sing-singbox >/dev/null 2>&1; then running=true; fi
+    committing=true
+    for file in "${files[@]}"; do
+        if cmp -s "$work/$file" "$CFG/$file"; then
+            touch "$CFG/$file" || return 1
+        else
+            mv -f "$work/$file" "$CFG/$file" || return 1
+        fi
+    done
+    validate_singbox_config "$CFG/singbox.json" || return 1
+    if [[ "$running" == true ]]; then
+        attempted=true
+        svc restart sing-singbox && _shared_routing_ready singbox || return 1
+    fi
+    committing=false
+    if [[ "$changed" == false ]]; then _info "sing-box 规则内容未变化"; fi
+    return 0
+)
+
+_refresh_rules() {
+    local core="$1" result=0 status=成功 tmp tags
+    if [[ "$core" == singbox ]]; then
+        _db_lock_acquire || return 1
+        _refresh_singbox_locked || result=1
+        _db_lock_release
+    else
+        tags=$(_active_rule_tags xray) || return 1
+        if [[ -n "$tags" ]]; then
+            update_xray_rules || result=1
+        else
+            _info "Xray 未引用预设规则集"
+            return 0
+        fi
+    fi
+    if (( result )); then status=失败; _err "$core 规则检查失败"; else _ok "$core 规则检查完成"; fi
+    tmp=$(mktemp "$CFG/.rules-status.XXXXXX") || return 1
+    printf '%s %s\n' "$(date '+%F %T')" "$status" >"$tmp" &&
+        mv -f "$tmp" "$CFG/$core-rules.status" || { rm -f "$tmp"; return 1; }
+    return "$result"
+}
+
+_run_rule_updates() {
+    local core result=0 scheduled_rules=true
+    for core in singbox xray; do
+        [[ -s "$CFG/$core.json" ]] || continue
+        _refresh_rules "$core" || result=1
+    done
+    return "$result"
+}
+
+_rule_timer_enabled() {
+    [[ "$DISTRO" != alpine && -f "$SYSTEMD_DIR/sing-lite-rules.timer" ]] &&
+        systemctl is-enabled --quiet sing-lite-rules.timer
+}
+
+_remove_rule_timer() {
+    local base="$SYSTEMD_DIR/sing-lite-rules"
+    [[ -f "$base.timer" || -f "$base.service" ]] || return 0
+    if [[ -f "$base.timer" ]]; then systemctl disable --now sing-lite-rules.timer || return 1; fi
+    # oneshot 在更新期间为 activating，等待事务完成，避免中断资源切换。
+    if [[ -f "$base.service" ]]; then
+        local state
+        while true; do
+            state=$(systemctl show sing-lite-rules.service -p ActiveState --value) || return 1
+            case "$state" in
+                activating|active|deactivating) sleep 1 || return 1 ;;
+                *) break ;;
+            esac
+        done
+    fi
+    rm -f "$base.timer" "$base.service" && systemctl daemon-reload
+}
+
+_install_rule_timer() (
+    local base="$SYSTEMD_DIR/sing-lite-rules" tmp script
+    [[ "$DISTRO" != alpine ]] && command -v systemctl >/dev/null || { _err "自动更新需要 systemd"; return 1; }
+    script=$(_system_script_path)
+    [[ -x "$script" ]] && grep -q -- '--update-rules)' "$script" || { _err "请先更新系统脚本 vless"; return 1; }
+    tmp=$(mktemp -d "$SYSTEMD_DIR/.sing-lite-rules.XXXXXX") || return 1
+    trap 'rm -rf "$tmp"' EXIT
+    cat >"$tmp/service" <<UNIT || return 1
+[Unit]
+Description=Refresh sing-lite routing rules
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart="$script" --update-rules
+UNIT
+    cat >"$tmp/timer" <<'UNIT' || return 1
+[Unit]
+Description=Daily sing-lite rule refresh
+
+[Timer]
+OnCalendar=*-*-* 04:00:00
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+    if ! { mv -f "$tmp/service" "$base.service" && mv -f "$tmp/timer" "$base.timer" &&
+           systemctl daemon-reload && systemctl enable --now sing-lite-rules.timer; }; then
+        _remove_rule_timer
+        return 1
+    fi
+)
+
+# 仅为已有代理配置的系统补装。保留菜单关闭记录和管理员手动禁用的单元。
+_ensure_default_rule_timer() {
+    [[ "$DISTRO" != alpine && ( -s "$CFG/singbox.json" || -s "$CFG/xray.json" ) ]] || return 0
+    [[ ! -e "$CFG/rules-auto.disabled" && ! -e "$SYSTEMD_DIR/sing-lite-rules.timer" ]] || return 0
+    if _install_rule_timer; then
+        _ok "已开启每日分流规则自动更新"
+    else
+        _warn "未能开启每日分流规则自动更新，可在规则集管理中重试"
+    fi
+}
+
+_toggle_rule_timer() {
+    local marker="$CFG/rules-auto.disabled"
+    if _rule_timer_enabled; then
+        touch "$marker" || return 1
+        if ! _remove_rule_timer; then
+            rm -f "$marker"
+            return 1
+        fi
+    else
+        _install_rule_timer && rm -f "$marker"
+    fi
+}
+
+_menu_status() {
+    local color='' reset=''
+    if _ui_tty_stdout; then
+        color="${3:-$D}"
+        reset="$NC"
+    fi
+    printf '    %s    %b%s%b\n' "$1" "$color" "$2" "$reset"
+}
+
+_rule_category() {
+    case "$1" in
+        ai|singbox-ai|skk-non-ip-ai|skk-ip-ai|skk-ai-*) echo AI ;;
+        youtube|yuu-non-ip-youtube) echo YouTube ;;
+        google|yuu-non-ip-google) echo Google ;;
+        twitter|yuu-*-twitter) echo 'X（Twitter）' ;;
+        stream|skk-*-stream) echo Stream ;;
+        stream-jp|skk-*-stream_jp) echo 'Stream JP' ;;
+        ads|skk-*-reject) echo 广告屏蔽 ;;
+        cn|skk-*-domestic|skk-ip-china_ip|skk-ip-china_ip_ipv6) echo 国内流量 ;;
+        custom) echo 自定义域名 ;;
+        all) echo 所有流量 ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
+_show_rule_status() {
+    local core="$1" tags tag source state next binary day clock result label
+    local -A states=() sources=()
+    local -a labels=()
+    _group_label "更新状态"
+    if [[ "$DISTRO" == alpine ]]; then
+        _menu_status 自动更新 "仅支持手动更新" "$Y"
+    elif _rule_timer_enabled; then
+        next=$(LC_ALL=C systemctl show sing-lite-rules.timer -p NextElapseUSecRealtime --value 2>/dev/null) || next=''
+        if [[ -n "$next" && "$next" != n/a ]]; then
+            next=$(LC_ALL=C date -d "$next" '+%F %T' 2>/dev/null || printf '%s' "$next")
+        else
+            next=待调度
+        fi
+        _menu_status 自动更新 "已开启（两个内核）" "$G"
+        _menu_status 更新周期 "每天 04:00–05:00"
+        _menu_status 下次检查 "$next"
+    else
+        _menu_status 自动更新 "已关闭（两个内核）" "$Y"
+    fi
+    if [[ -s "$CFG/$core-rules.status" ]] && read -r day clock result <"$CFG/$core-rules.status"; then
+        _menu_status 上次检查 "$day $clock"
+        if [[ "$result" == 成功 ]]; then _menu_status 检查结果 "$result" "$G"
+        else _menu_status 检查结果 "$result" "$R"; fi
+    else
+        _menu_status 上次检查 暂无记录
+    fi
+    _line
+    _group_label "当前规则集"
+    tags=$(_active_rule_tags "$core") || return 1
+    [[ -n "$tags" ]] || { echo "    当前没有引用规则集"; return 0; }
+    if [[ "$core" == xray ]]; then
+        source=Loyalsoldier
+        state=无效或缺失
+        if binary=$(_lite_xray_binary) && _validate_xray_rules "$CFG/xray-rules" "$binary"; then state=正常; fi
+    fi
+    while IFS= read -r tag; do
+        [[ "$tag" =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
+        if [[ "$core" == singbox ]]; then
+            source=Sukka
+            [[ "$tag" != yuu-* ]] || source=Yuu
+            state=无效或缺失
+            if _singbox_ruleset_source_url "$tag" >/dev/null && _singbox_sukka_ai_cache_valid "$tag" &&
+               [[ -s "$(_singbox_ruleset_source_path "$tag")" ]]; then state=正常; fi
+        fi
+        label=$(_rule_category "$tag")
+        if [[ -z "${states[$label]:-}" ]]; then
+            labels+=("$label")
+            sources[$label]="$source"
+            states[$label]=正常
+        fi
+        if [[ "$state" != 正常 ]]; then states[$label]="$state"; fi
+    done <<<"$tags"
+    # 按终端列宽排版中英文，任一组成文件损坏时整类标记为异常。
+    for label in "${labels[@]}"; do
+        printf '%s\t%s\t%s\n' "$label" "${sources[$label]}" "${states[$label]}"
+    done | python3 -c '
+import sys, unicodedata
+def width(text):
+    return sum(2 if unicodedata.east_asian_width(c) in ("F", "W") else 1 for c in text)
+rows = [("分类", "来源", "状态")] + [line.rstrip("\n").split("\t") for line in sys.stdin]
+size = max(16, max(width(row[0]) for row in rows)) + 2
+for label, source, status in rows:
+    if sys.argv[1] != "none" and status != "状态":
+        status = ("\033[32m" if status == "正常" else "\033[31m") + status + "\033[0m"
+    print("    " + label + " " * (size-width(label)) + source + " " * (16-width(source)) + status)
+' "$(_ui_color_mode 1)"
+}
+
+_manage_rule_updates() {
+    local core="$1" choice
+    while true; do
+        _routing_header "规则集管理" "$core"
+        _show_rule_status "$core" || _err "读取规则状态失败"
+        _line
+        _item 1 "立即更新规则集"
+        if [[ "$DISTRO" != alpine ]]; then
+            if _rule_timer_enabled; then _item 2 "关闭自动更新（两个内核）"
+            else _item 2 "开启自动更新（两个内核）"; fi
+        fi
+        _menu_footer
+        _menu_prompt choice || return
+        case "$choice" in
+            1) _refresh_rules "$core" || true; _pause ;;
+            2)
+                [[ "$DISTRO" != alpine ]] || { _err "无效选择"; _pause; continue; }
+                _toggle_rule_timer ||
+                    { _err "切换自动更新失败"; _pause; } ;;
+            0) return 0 ;;
+            *) _err "无效选择"; _pause ;;
+        esac
+    done
+}
+
 configure_xray_routing_rules() {
     local rules next choice index from to count
     while true; do
@@ -12380,9 +12656,8 @@ configure_xray_routing_rules() {
         _item 1 "设置规则"
         _item 2 "删除规则"
         _item 3 "调整顺序"
-        _item 4 "更新规则集"
-        _item 0 "返回"
-        read -rp "  请选择: " choice || return
+        _menu_footer
+        _menu_prompt choice || return
         case "$choice" in
             1)
                 _set_xray_routing_rule "$rules" || return 1
@@ -12412,7 +12687,6 @@ configure_xray_routing_rules() {
                 to=${to:-1}
                 [[ "$to" != 0 ]] || continue
                 if ! next=$(_move_xray_routing_rule "$rules" "$from" "$to"); then _pause; continue; fi ;;
-            4) update_xray_rules && _ok "规则集已更新"; _pause; continue ;;
             0) return ;;
             *) _err "无效选择"; _pause; continue ;;
         esac
@@ -12430,8 +12704,8 @@ configure_singbox_routing_rules() {
         _item 1 "设置规则"
         _item 2 "删除规则"
         _item 3 "调整顺序"
-        _item 0 "返回"
-        read -rp "  请选择: " choice || return
+        _menu_footer
+        _menu_prompt choice || return
         case "$choice" in
             1) _add_routing_rule ;;
             2) _del_routing_rule ;;
@@ -12447,20 +12721,23 @@ _add_routing_rule() {
     local chain_node="${1:-}" outbound
     _routing_header "设置规则" singbox
     if [[ -n "$chain_node" ]]; then printf '  出口: %s\n' "$chain_node"; fi
+    _group_label "服务分类"
     _item "1" "AI"
     _item "2" "Stream"
     _item "3" "Stream JP"
     _item "4" "YouTube"
     _item "5" "Google"
-    _item "6" "X"
+    _item "6" "X（Twitter）"
+    _group_label "其他规则"
     _item "c" "自定义域名"
     if [[ -z "$chain_node" ]]; then _item "b" "广告屏蔽"; fi
     _item "a" "所有流量"
-    _item "0" "返回"
-    _line
+    _menu_footer
 
     local rule_choice ip_version_choice overwrite
-    read -rp "  请选择: " rule_choice || return
+    local allowed='^[0-6aAbBcC]$'
+    [[ -z "$chain_node" ]] || allowed='^[0-6aAcC]$'
+    _menu_prompt rule_choice '' "$allowed" || return
 
     local rule_type="" custom_domains=""
     case "$rule_choice" in
@@ -12523,7 +12800,7 @@ _add_routing_rule() {
     if [[ -n "$chain_node" ]]; then
         outbound="chain:$chain_node"
     else
-        outbound=$(_select_outbound "选择出口" "no_check") || return
+        outbound=$(_select_outbound "选择出口" "no_check" "$rule_type") || return
     fi
     [[ -z "$outbound" ]] && return
 
@@ -12534,9 +12811,11 @@ _add_routing_rule() {
     _item 1 "仅 IPv4"
     _item 2 "仅 IPv6"
     _item 3 "IPv4 + IPv6（默认）"
-    read -rp "  请选择 [1-3，默认 3]: " ip_version_choice || return
+    _menu_footer
+    _menu_prompt ip_version_choice 3 '^[0-3]$' || return
 
     case "$ip_version_choice" in
+        0) return 0 ;;
         1) ip_version="ipv4_only" ;;
         2) ip_version="ipv6_only" ;;
         3|"") ip_version="as_is" ;;
@@ -12555,13 +12834,13 @@ _add_routing_rule() {
                     as_is|asis) ip_text="ALL" ;;
                 esac
                 _warn "所有流量 规则(${ip_text})已存在"
-                read -rp "  是否覆盖? [y/N]: " overwrite || return
+                _menu_confirm overwrite "是否覆盖？" y/N || return
                 [[ ! "$overwrite" =~ ^[Yy]$ ]] && return
             fi
         else
             if db_has_routing_rule "$rule_type"; then
                 _warn "${ROUTING_PRESET_NAMES[$rule_type]:-$rule_type} 规则已存在"
-                read -rp "  是否覆盖? [y/N]: " overwrite || return
+                _menu_confirm overwrite "是否覆盖？" y/N || return
                 [[ ! "$overwrite" =~ ^[Yy]$ ]] && return
             fi
         fi
@@ -12827,10 +13106,9 @@ manage_warp() {
             _item "4" "卸载 WGCF"
         fi
     fi
-    _item "0" "返回"
-    _line
+    _menu_footer
 
-    read -rp "  请选择: " choice
+    _menu_prompt choice || return 1
     choice=$(echo "$choice" | tr -d ' \t')
 
     if [[ "$status" == "not_configured" ]]; then
@@ -12905,7 +13183,7 @@ manage_warp() {
                 ;;
             4)
                 echo ""
-                read -rp "  确认卸载 WARP? [y/N]: " confirm
+                _menu_confirm confirm "确认卸载 WARP？" y/N || return 1
                 if [[ "$confirm" =~ ^[Yy] ]]; then
                     uninstall_warp
                 fi
@@ -12935,10 +13213,9 @@ configure_direct_outbound() {
     _item "3" "优先 IPv4（双栈环境，优先 IPv4）"
     _item "4" "优先 IPv6（双栈环境，优先 IPv6）"
     _item "5" "AsIs（默认值，不做处理）"
-    _item "0" "返回"
-    _line
+    _menu_footer
 
-    read -rp "  请选择: " choice
+    _menu_prompt choice '' '^[0-5]$' || return 1
 
     local new_setting=""
     case "$choice" in
@@ -12972,8 +13249,8 @@ _manage_routing_options() {
         _routing_header "更多设置" singbox
         _item 1 "直连出口"
         _item 2 "访问限制"
-        _item 0 "返回"
-        read -rp "  请选择: " choice || return
+        _menu_footer
+        _menu_prompt choice || return
         case "$choice" in
             1) configure_direct_outbound ;;
             2) manage_access_restrictions ;;
@@ -12992,29 +13269,32 @@ manage_routing() {
     while true; do
         _routing_header "分流管理" "$ROUTING_ACTIVE_CORE"
         show_routing_status "$ROUTING_ACTIVE_CORE" || return 1
+        _group_label "分流配置"
         _item 1 "WARP 管理"
         _item 2 "链式代理"
         _item 3 "配置分流规则"
-        _item 4 "检查配置"
-        _item 5 "查看配置"
-        if [[ "$ROUTING_ACTIVE_CORE" == singbox ]]; then _item 6 "更多设置"; fi
+        _item 4 "规则集管理"
+        _group_label "配置与维护"
+        _item 5 "检查配置"
+        _item 6 "查看配置"
+        if [[ "$ROUTING_ACTIVE_CORE" == singbox ]]; then _item 7 "更多设置"; fi
         if [[ "$can_switch" == true ]]; then _item 9 "切换内核"; fi
-        _item 0 "返回"
-        _line
-        read -rp "  请选择: " choice || return
+        _menu_footer
+        _menu_prompt choice || return
         case "$choice" in
             1) manage_warp ;;
             2) manage_chain_proxy ;;
             3) configure_routing_rules "$ROUTING_ACTIVE_CORE" ;;
-            4)
+            4) _manage_rule_updates "$ROUTING_ACTIVE_CORE" ;;
+            5)
                 _routing_header "检查配置" "$ROUTING_ACTIVE_CORE"
                 test_routing "$ROUTING_ACTIVE_CORE"
                 _pause ;;
-            5)
+            6)
                 _routing_header "查看配置" "$ROUTING_ACTIVE_CORE"
                 show_runtime_config "$ROUTING_ACTIVE_CORE"
                 _pause ;;
-            6)
+            7)
                 if [[ "$ROUTING_ACTIVE_CORE" == singbox ]]; then
                     _manage_routing_options "$ROUTING_ACTIVE_CORE"
                 else _err "无效选择"; _pause; fi ;;
@@ -13919,7 +14199,7 @@ _add_chain_node_interactive() {
     if db_chain_node_exists "$final_name"; then
         echo ""
         _warn "节点 '$final_name' 已存在"
-        read -rp "  是否覆盖? [y/N]: " overwrite
+        _menu_confirm overwrite "是否覆盖？" y/N || return 1
         if [[ ! "$overwrite" =~ ^[Yy]$ ]]; then
             _info "已取消"
             _pause
@@ -13939,7 +14219,7 @@ _add_chain_node_interactive() {
 
         # 询问是否立即配置分流
         echo ""
-        read -rp "  是否立即将此节点用于分流? [y/N]: " use_now
+        _menu_confirm use_now "是否立即将此节点用于分流？" y/N || return 1
         if [[ "$use_now" =~ ^[Yy]$ ]]; then
             _select_routing_core || return 0
             case "$ROUTING_SELECTED_CORE" in
@@ -14004,7 +14284,7 @@ _import_subscription_interactive() {
     _line
     echo -e "  ${G}✓${NC} 解析成功，共 ${C}$total_count${NC} 个节点"
     _line
-    echo -e "  ${W}协议统计:${NC}"
+    _group_label "协议统计"
     for t in "${!types[@]}"; do
         echo -e "    • $t: ${types[$t]} 个"
     done
@@ -14034,7 +14314,7 @@ _import_subscription_interactive() {
     _batch_latency_nodes "$tmp_results" "$LATENCY_PARALLEL" < "$tmp_nodes"
 
     echo ""
-    echo -e "  ${W}节点列表 (按延迟排序):${NC}"
+    _group_label "节点列表 (按延迟排序)"
     _line
 
     _display_sorted_latencies "$tmp_results"
@@ -14043,7 +14323,7 @@ _import_subscription_interactive() {
 
     # 确认导入
     echo ""
-    read -rp "  确认导入这 $total_count 个节点? [Y/n]: " confirm
+    _menu_confirm confirm "确认导入这 $total_count 个节点？" Y/n || return 1
 
     if [[ "$confirm" =~ ^[Nn]$ ]]; then
         _info "已取消导入"
@@ -14165,7 +14445,7 @@ _import_alice_nodes() {
     if [[ $imported -gt 0 ]]; then
         echo ""
         _line
-        echo -e "  ${W}负载均衡配置${NC}"
+        _group_label "负载均衡配置"
         echo ""
 
         # 检查是否已存在 Alice 负载均衡组
@@ -14178,14 +14458,14 @@ _import_alice_nodes() {
             local node_count=$(echo "$existing_group" | jq -r '.nodes | length')
             echo -e "  策略: ${D}$strategy${NC}, 节点数: ${D}$node_count${NC}"
             echo ""
-            echo -e "  ${W}选择操作:${NC}"
-            echo -e "    ${C}$(_menu_badge "1")${NC} 保持现有配置 ${D}(不修改)${NC}"
-            echo -e "    ${C}$(_menu_badge "2")${NC} 删除负载均衡组 ${D}(清除配置)${NC}"
-            echo -e "    ${C}$(_menu_badge "3")${NC} 重新创建负载均衡组 ${D}(覆盖现有)${NC}"
+            _group_label "选择操作"
+            _item "1" "保持现有配置 ${D}(不修改)${NC}"
+            _item "2" "删除负载均衡组 ${D}(清除配置)${NC}"
+            _item "3" "重新创建负载均衡组 ${D}(覆盖现有)${NC}"
             echo ""
 
             local choice
-            read -p "  请选择 [1-3, 默认 1]: " choice
+            _menu_prompt choice 1 '^[1-3]$' || return 1
             choice=${choice:-1}
 
             case "$choice" in
@@ -14206,12 +14486,12 @@ _import_alice_nodes() {
         else
             echo -e "  是否创建负载均衡组? ${D}(方便自动分配流量)${NC}"
             echo ""
-            echo -e "    ${C}$(_menu_badge "Y")${NC} 创建负载均衡组 ${D}(推荐)${NC}"
-            echo -e "    ${C}$(_menu_badge "N")${NC} 稍后手动配置"
+            _item "Y" "创建负载均衡组 ${D}(推荐)${NC}"
+            _item "N" "稍后手动配置"
             echo ""
 
             local create_lb
-            read -p "  请选择 [Y/n]: " create_lb
+            _menu_confirm create_lb "请选择" Y/n || return 1
 
             if [[ ! "$create_lb" =~ ^[Nn]$ ]]; then
                 _create_alice_balancer_inline "$imported"
@@ -14231,15 +14511,15 @@ _create_alice_balancer_inline() {
     local node_count=${1:-8}
 
     echo ""
-    echo -e "  ${W}配置负载均衡策略:${NC}"
-    echo -e "    ${C}$(_menu_badge "1")${NC} leastPing   ${D}(最低延迟 - 推荐)${NC}"
-    echo -e "    ${C}$(_menu_badge "2")${NC} selector    ${D}(固定首节点)${NC}"
+    _group_label "配置负载均衡策略"
+    _item "1" "leastPing   ${D}(最低延迟 - 推荐)${NC}"
+    _item "2" "selector    ${D}(固定首节点)${NC}"
     echo ""
     echo -e "  ${Y}说明:${NC} leastPing会自动选择延迟最低的节点"
     echo ""
 
     local strategy_choice
-    read -p "  请选择策略 [1-3, 默认 1]: " strategy_choice
+    _menu_prompt strategy_choice 1 '^[1-3]$' || return 1
     strategy_choice=${strategy_choice:-1}
 
     local strategy
@@ -14353,7 +14633,7 @@ _import_akile_nodes() {
     if [[ $imported -gt 0 ]]; then
         echo ""
         _line
-        echo -e "  ${W}负载均衡配置${NC}"
+        _group_label "负载均衡配置"
         echo ""
 
         # 检查是否已存在 Akile 负载均衡组
@@ -14366,14 +14646,14 @@ _import_akile_nodes() {
             local node_count=$(echo "$existing_group" | jq -r '.nodes | length')
             echo -e "  策略: ${D}$strategy${NC}, 节点数: ${D}$node_count${NC}"
             echo ""
-            echo -e "  ${W}选择操作:${NC}"
-            echo -e "    ${C}$(_menu_badge "1")${NC} 保持现有配置 ${D}(不修改)${NC}"
-            echo -e "    ${C}$(_menu_badge "2")${NC} 删除负载均衡组 ${D}(清除配置)${NC}"
-            echo -e "    ${C}$(_menu_badge "3")${NC} 重新创建负载均衡组 ${D}(覆盖现有)${NC}"
+            _group_label "选择操作"
+            _item "1" "保持现有配置 ${D}(不修改)${NC}"
+            _item "2" "删除负载均衡组 ${D}(清除配置)${NC}"
+            _item "3" "重新创建负载均衡组 ${D}(覆盖现有)${NC}"
             echo ""
 
             local choice
-            read -p "  请选择 [1-3, 默认 1]: " choice
+            _menu_prompt choice 1 '^[1-3]$' || return 1
             choice=${choice:-1}
 
             case "$choice" in
@@ -14394,12 +14674,12 @@ _import_akile_nodes() {
         else
             echo -e "  是否创建负载均衡组? ${D}(方便自动分配流量)${NC}"
             echo ""
-            echo -e "    ${C}$(_menu_badge "Y")${NC} 创建负载均衡组 ${D}(推荐)${NC}"
-            echo -e "    ${C}$(_menu_badge "N")${NC} 稍后手动配置"
+            _item "Y" "创建负载均衡组 ${D}(推荐)${NC}"
+            _item "N" "稍后手动配置"
             echo ""
 
             local create_lb
-            read -p "  请选择 [Y/n]: " create_lb
+            _menu_confirm create_lb "请选择" Y/n || return 1
 
             if [[ ! "$create_lb" =~ ^[Nn]$ ]]; then
                 _create_akile_balancer_inline "$imported"
@@ -14419,15 +14699,15 @@ _create_akile_balancer_inline() {
     local node_count=${1:-12}
 
     echo ""
-    echo -e "  ${W}配置负载均衡策略:${NC}"
-    echo -e "    ${C}$(_menu_badge "1")${NC} leastPing   ${D}(最低延迟 - 推荐)${NC}"
-    echo -e "    ${C}$(_menu_badge "2")${NC} selector    ${D}(固定首节点)${NC}"
+    _group_label "配置负载均衡策略"
+    _item "1" "leastPing   ${D}(最低延迟 - 推荐)${NC}"
+    _item "2" "selector    ${D}(固定首节点)${NC}"
     echo ""
     echo -e "  ${Y}说明:${NC} leastPing会自动选择延迟最低的节点"
     echo ""
 
     local strategy_choice
-    read -p "  请选择策略 [1-3, 默认 1]: " strategy_choice
+    _menu_prompt strategy_choice 1 '^[1-3]$' || return 1
     strategy_choice=${strategy_choice:-1}
 
     local strategy
@@ -14478,12 +14758,11 @@ create_load_balance_group() {
     echo -e "  ${G}找到 $node_count 个节点${NC}"
     echo ""
     echo -e "  ${Y}负载均衡策略:${NC}"
-    echo -e "  ${G}$(_menu_badge "1")${NC} leastPing   ${D}(最低延迟 - 推荐)${NC}"
-    echo -e "  ${G}$(_menu_badge "2")${NC} selector    ${D}(固定首节点)${NC}"
-    echo -e "  ${G}$(_menu_badge "0")${NC} 返回"
-    _line
+    _item "1" "leastPing   ${D}(最低延迟 - 推荐)${NC}"
+    _item "2" "selector    ${D}(固定首节点)${NC}"
+    _menu_footer
 
-    read -rp "  请选择策略: " strategy_choice
+    _menu_prompt strategy_choice || return 1
 
     local strategy=""
     local strategy_name=""
@@ -14512,12 +14791,11 @@ create_load_balance_group() {
 
     echo ""
     echo -e "  ${Y}选择节点:${NC}"
-    echo -e "  ${G}$(_menu_badge "1")${NC} 使用所有节点 (推荐)"
-    echo -e "  ${G}$(_menu_badge "2")${NC} 手动选择节点"
-    echo -e "  ${G}$(_menu_badge "0")${NC} 返回"
-    _line
+    _item "1" "使用所有节点 (推荐)"
+    _item "2" "手动选择节点"
+    _menu_footer
 
-    read -rp "  请选择: " node_choice
+    _menu_prompt node_choice || return 1
 
     local selected_nodes="[]"
     case "$node_choice" in
@@ -14666,11 +14944,10 @@ manage_chain_proxy() {
         _item "9" "测试所有节点延迟"
         _item "10" "删除节点"
         if [[ "${ROUTING_ACTIVE_CORE:-singbox}" == singbox ]]; then _item "11" "删除负载均衡组"; fi
-        _item "0" "返回"
-        _line
+        _menu_footer
 
         local choice
-        read -rp "  请选择: " choice || return
+        _menu_prompt choice || return
 
         case "$choice" in
             1)
@@ -14764,7 +15041,7 @@ manage_chain_proxy() {
 
                 _ok "延迟检测完成 ($count 个节点)"
                 echo ""
-                echo -e "  ${W}延迟排序 (从低到高):${NC}"
+                _group_label "延迟排序 (从低到高)"
                 _line
 
                 _display_sorted_latencies "$tmp_results" "routing_marks"
@@ -14787,13 +15064,13 @@ manage_chain_proxy() {
 
                 local i=1
                 echo "$nodes" | jq -r '.[] | .name' | while read -r name; do
-                    echo -e "  ${C}$(_menu_badge "$i")${NC} $name"
+                    _item "$i" "$name"
                     ((i++))
                 done
 
                 _line
                 echo -e "  ${D}输入 all 删除全部, 0 返回${NC}"
-                read -rp "  选择编号: " idx
+                read -rp "  请输入序号: " idx || return 1
 
                 if [[ "$idx" == "0" ]]; then
                     continue
@@ -14843,13 +15120,13 @@ manage_chain_proxy() {
                         *) strategy_name="$strategy" ;;
                     esac
 
-                    echo -e "  ${C}$(_menu_badge "$idx")${NC} ${G}$name${NC} ${D}($strategy_name, $nodes 节点)${NC}"
+                    _item "$idx" "${G}$name${NC} ${D}($strategy_name, $nodes 节点)${NC}"
                     ((idx++))
                 done
 
                 _line
                 echo -e "  ${D}输入 all 删除全部, 0 返回${NC}"
-                read -rp "  选择编号: " del_idx
+                read -rp "  请输入序号: " del_idx || return 1
 
                 if [[ "$del_idx" == "0" ]]; then
                     continue
@@ -14895,9 +15172,7 @@ check_bbr_status() {
 
 # 一键开启 BBR 优化
 enable_bbr() {
-    _header
-    _section "BBR 网络优化"
-    _line
+    _menu_header "BBR 网络优化"
 
     # 检查内核版本
     local kernel_full kernel_ver kernel_major kernel_minor
@@ -14958,9 +15233,8 @@ enable_bbr() {
         echo ""
         _item "1" "重新优化 (更新参数)"
         _item "2" "卸载 BBR 优化"
-        _item "0" "返回"
-        _line
-        read -rp "  请选择: " choice
+        _menu_footer
+        _menu_prompt choice || return 1
         case "$choice" in
             1) ;;  # 继续执行优化
             2)
@@ -14974,7 +15248,7 @@ enable_bbr() {
             *) return 0 ;;
         esac
     else
-        read -rp "  确认开启 BBR 优化? [Y/n]: " confirm
+        _menu_confirm confirm "确认开启 BBR 优化？" Y/n || return 1
         [[ "$confirm" =~ ^[nN]$ ]] && return
     fi
 
@@ -15127,7 +15401,7 @@ show_all_protocols_info() {
     local protocol core ports choice idx
     local -a protocols
     while true; do
-        _header
+        _menu_header "选择协议查看分享"
         protocols=(); idx=1
         while IFS= read -r protocol; do
             [[ -n "$protocol" ]] || continue
@@ -15137,8 +15411,8 @@ show_all_protocols_info() {
             protocols+=("$protocol"); idx=$((idx+1))
         done < <(db_get_all_protocols)
         _item a "一键展示所有分享链接"
-        _item 0 "返回"
-        read -rp "  请选择: " choice || return
+        _menu_footer
+        _menu_prompt choice || return
         case "$choice" in
             0) return ;;
             a|A) show_all_share_links; _pause ;;
@@ -15220,9 +15494,7 @@ manage_protocol_services() {
     [[ -z "$installed" ]] && { _warn "未安装任何协议"; return; }
 
     while true; do
-        _header
-        _section "协议服务管理"
-        _line
+        _menu_header "协议服务管理"
         show_protocols_overview  # 使用简洁概览
         _line
 
@@ -15230,11 +15502,10 @@ manage_protocol_services() {
         _item "2" "停止所有服务"
         _item "3" "启动所有服务"
         _item "4" "查看服务状态"
-        _item "5" "查看运行配置文件（Sing-box / Xray / 官方 Snell）"
-        _item "0" "返回"
-        _line
+        _item "5" "查看运行配置文件（sing-box / Xray / 官方 Snell）"
+        _menu_footer
 
-        read -rp "  请选择: " choice || return
+        _menu_prompt choice || return
         case $choice in
             1)
                 _info "重启所有服务..."
@@ -15361,15 +15632,15 @@ select_port_to_uninstall() {
 
     local i=1
     for port in "${port_array[@]}"; do
-        echo -e "  ${G}$(_menu_badge "$i")${NC} 端口 ${G}$port${NC}"
+        _item "$i" "端口 ${G}$port${NC}"
         ((i++))
     done
-    echo -e "  ${G}$(_menu_badge "$i")${NC} 卸载所有端口"
-    echo "  $(_menu_badge "0") 返回"
+    _item "$i" "卸载所有端口"
+    _menu_footer
     echo ""
 
     local choice
-    read -p "$(echo -e "  ${GREEN}请选择要卸载的端口 [0-$i]:${NC} ")" choice
+    _menu_prompt choice || return 1
 
     if [[ "$choice" == "0" ]]; then
         echo -e "${YELLOW}已取消，返回上级菜单${NC}"
@@ -15395,8 +15666,8 @@ uninstall_specific_protocol() {
     installed=$(get_installed_protocols)
     [[ -n "$installed" ]] || { _warn '未安装任何协议'; return; }
     while IFS= read -r protocol; do protocols+=("$protocol"); _item "${#protocols[@]}" "$(get_protocol_name "$protocol")"; done <<<"$installed"
-    _item 0 返回
-    read -rp '  选择要卸载的协议: ' choice || return
+    _menu_footer
+    _menu_prompt choice || return
     [[ "$choice" != 0 ]] || return
     [[ "$choice" =~ ^[1-9][0-9]*$ ]] && ((choice <= ${#protocols[@]})) || return 1
     selected="${protocols[choice-1]}"
@@ -15408,7 +15679,7 @@ uninstall_specific_protocol() {
     else
         select_port_to_uninstall "$selected" || return 1
     fi
-    read -rp '  确认卸载? [y/N]: ' choice || return
+    _menu_confirm choice "确认卸载？" y/N || return
     [[ "$choice" =~ ^[yY]$ ]] || return
     if is_singbox_snell_protocol "$selected"; then
         _apply_singbox_snell_change remove "$SELECTED_PORT" '{}' "$selected" || return 1
@@ -15452,8 +15723,9 @@ show_server_info() {
 do_uninstall() {
     local confirm service dir name file
     check_installed || { _warn '未安装'; return; }
-    read -rp '  确认卸载? [y/N]: ' confirm || return
+    _menu_confirm confirm "确认卸载？" y/N || return
     [[ "$confirm" =~ ^[yY]$ ]] || return
+    _remove_rule_timer || { _err "停止规则定时任务失败"; return 1; }
     # 辅助服务与代理核心同属 lite，必须先停止再删除其配置。
     for service in sing-cloudflared sing-realm; do
         if svc status "$service" >/dev/null 2>&1; then
@@ -15487,12 +15759,13 @@ do_uninstall() {
 }
 select_vless_mode() {
     local choice
+    _menu_header "选择 VLESS 模式"
     _item 1 "VLESS REALITY + Vision"
     _item 2 "VLESS XHTTP + REALITY (Xray)"
     _item 3 "VLESS Encryption (Xray)"
-    _item 0 "返回"
+    _menu_footer
     while true; do
-        read -rp '  请选择 [1]: ' choice || return 1
+        _menu_prompt choice 1 || return 1
         case "${choice:-1}" in
             1) VLESS_SECURITY_MODE=reality; select_vless_reality_implementation; return $? ;;
             2) VLESS_SECURITY_MODE=reality; SELECTED_PROTOCOL=vless-xhttp; return 0 ;;
@@ -15506,11 +15779,12 @@ select_vless_mode() {
 # 两个 REALITY 实现使用独立协议键，在检查已有端口前完成选择。
 select_vless_reality_implementation() {
     local choice
-    _item 1 "Xray (默认，独立分流，未匹配直连)"
-    _item 2 "Sing-box (统一分流)"
-    _item 0 "返回"
+    _menu_header "选择 REALITY 内核"
+    _item 1 "Xray（独立分流，未匹配直连）"
+    _item 2 "sing-box（统一分流）"
+    _menu_footer
     while true; do
-        read -rp '  请选择 [1]: ' choice || return 1
+        _menu_prompt choice 1 || return 1
         case "${choice:-1}" in
             1) SELECTED_PROTOCOL=vless; return 0 ;;
             2) SELECTED_PROTOCOL=vless-singbox; return 0 ;;
@@ -15523,20 +15797,20 @@ select_vless_reality_implementation() {
 # 协议选择菜单
 select_protocol() {
     local choice
-    _line
+    _menu_header "选择安装协议"
     _item 1 "VLESS REALITY / XHTTP / Encryption"
     _item 2 "Shadowsocks 2022 / 传统版"
     _item 3 "SOCKS5 明文"
     _item 4 "Hysteria2"
     _item 5 "TUIC v5"
     _item 6 "AnyTLS"
-    _item 7 "Naive (Sing-box)"
+    _item 7 "Naive (sing-box)"
     _item 8 "SS2022 + ShadowTLS v3"
     _item 9 "Snell v5"
     _item 10 "Snell v6"
-    _item 0 "返回"
+    _menu_footer
     while true; do
-        read -rp "  选择协议 [0-10]: " choice || return 1
+        _menu_prompt choice || return 1
         case "$choice" in
             0) SELECTED_PROTOCOL=""; return 1 ;;
             1) select_vless_mode; return ;;
@@ -15558,11 +15832,12 @@ select_protocol() {
 # Snell v6 的实现选择先于已有实例检查，两种实现使用不同协议键。
 select_snell_v6_implementation() {
     local choice
-    _item 1 "Sing-box Snell v6 (统一分流)"
+    _menu_header "选择 Snell v6 实现"
+    _item 1 "sing-box Snell v6 (统一分流)"
     _item 2 "Surge 官方 Snell v6 (独立服务)"
-    _item 0 "返回"
+    _menu_footer
     while true; do
-        read -rp "  请选择 [1]: " choice || return 1
+        _menu_prompt choice 1 || return 1
         case "${choice:-1}" in
             1) SELECTED_PROTOCOL=snell-v6-singbox; return 0 ;;
             2) SELECTED_PROTOCOL=snell-v6; return 0 ;;
@@ -15574,11 +15849,12 @@ select_snell_v6_implementation() {
 
 select_snell_v5_implementation() {
     local choice
-    _item 1 "Sing-box Snell v5 (统一分流)"
+    _menu_header "选择 Snell v5 实现"
+    _item 1 "sing-box Snell v5 (统一分流)"
     _item 2 "Surge 官方 Snell v5 (独立服务)"
-    _item 0 "返回"
+    _menu_footer
     while true; do
-        read -rp "  请选择 [1]: " choice || return 1
+        _menu_prompt choice 1 || return 1
         case "${choice:-1}" in
             1) SELECTED_PROTOCOL=snell-v5; return 0 ;;
             2) SELECTED_PROTOCOL=snell-v5-official; return 0 ;;
@@ -15590,17 +15866,14 @@ select_snell_v5_implementation() {
 
 # Shadowsocks 版本选择子菜单
 select_ss_version() {
-    echo ""
-    _line
-    echo -e "  ${W}选择 Shadowsocks 版本${NC}"
-    _line
-    _item "1" "SS2022 ${D}(新版加密, 需时间同步)${NC}"
-    _item "2" "SS 传统版 ${D}(兼容性好, 无时间校验)${NC}"
-    _item "0" "返回"
-    echo ""
+    local ss_choice
+    _menu_header "选择 Shadowsocks 版本"
+    _item "1" "Shadowsocks 2022（需时间同步）"
+    _item "2" "Shadowsocks 传统版（无时间校验）"
+    _menu_footer
 
     while true; do
-        read -rp "  选择版本 [0-2]: " ss_choice
+        _menu_prompt ss_choice || return 1
         case $ss_choice in
             1) SELECTED_PROTOCOL="ss2022"; return 0 ;;
             2) SELECTED_PROTOCOL="ss-legacy"; return 0 ;;
@@ -15611,7 +15884,6 @@ select_ss_version() {
 }
 
 do_install_server() {
-    _header
     select_protocol || return 1
     local protocol="$SELECTED_PROTOCOL" core port record password username uuid keys sid sni method psk
     core=$(protocol_core "$protocol")
@@ -15683,7 +15955,7 @@ do_install_server() {
             sni=$(ask_sni_config www.bing.com) || return 1
             if [[ "$protocol" == hy2 ]]; then
                 local obfs="" enable_obfs
-                read -rp '  启用 Salamander 混淆？启用后普通 HTTPS 客户端无法访问该 UDP 端口 [y/N]: ' enable_obfs || return 1
+                _menu_confirm enable_obfs "启用 Salamander 混淆？启用后普通 HTTPS 客户端无法访问该 UDP 端口" y/N || return 1
                 if [[ "$enable_obfs" =~ ^[yY]$ ]]; then
                     while true; do
                         obfs=$(ask_password 24 "Salamander 混淆密码（至少 4 位）") || return 1
@@ -16653,7 +16925,7 @@ set_link_name() {
 add_external_link() {
     echo ""
     _line
-    echo -e "  ${W}添加分享链接${NC}"
+    _group_label "添加分享链接"
     echo -e "  ${D}支持: vless://, vmess://, trojan://, ss://, hysteria2://, anytls://${NC}"
     _line
     echo ""
@@ -16694,7 +16966,7 @@ add_external_link() {
 add_external_sub() {
     echo ""
     _line
-    echo -e "  ${W}添加订阅链接${NC}"
+    _group_label "添加订阅链接"
     echo -e "  ${D}支持 V2Ray/Base64 订阅、Clash YAML 订阅${NC}"
     _line
     echo ""
@@ -16744,10 +17016,7 @@ add_external_sub() {
 
 # 查看外部节点
 show_external_nodes() {
-    echo ""
-    _line
-    echo -e "  ${W}外部节点列表${NC}"
-    _line
+    _menu_header "外部节点列表"
 
     local count=0
 
@@ -16761,7 +17030,7 @@ show_external_nodes() {
             ((count++))
             local name=$(get_link_name "$link")
             local proto="${link%%://*}"
-            echo -e "  ${G}$(_menu_badge "$idx")${NC} [$proto] $name"
+            _item "$idx" "[$proto] $name"
         done < "$EXTERNAL_LINKS_FILE"
         [[ $idx -eq 0 ]] && echo -e "  ${D}(无)${NC}"
     fi
@@ -16777,7 +17046,7 @@ show_external_nodes() {
             local node_count=0
             [[ -f "$cache_file" ]] && node_count=$(grep -c '://' "$cache_file" 2>/dev/null || echo 0)
             ((count+=node_count))
-            echo -e "  ${G}$(_menu_badge "$idx")${NC} $url ${D}($node_count 个节点)${NC}"
+            _item "$idx" "$url ${D}($node_count 个节点)${NC}"
         done < "$EXTERNAL_SUBS_FILE"
         [[ $idx -eq 0 ]] && echo -e "  ${D}(无)${NC}"
     fi
@@ -16792,10 +17061,7 @@ show_external_nodes() {
 rename_external_node() {
     [[ -f "$EXTERNAL_LINKS_FILE" ]] || { _warn "没有可重命名的分享链接节点"; return; }
 
-    echo ""
-    _line
-    echo -e "  ${W}重命名外部节点${NC}"
-    _line
+    _menu_header "重命名外部节点"
 
     mapfile -t links < <(grep -v '^\s*#' "$EXTERNAL_LINKS_FILE" 2>/dev/null | sed '/^\s*$/d')
     [[ ${#links[@]} -gt 0 ]] || { _warn "没有可重命名的分享链接节点"; return; }
@@ -16803,7 +17069,7 @@ rename_external_node() {
     local i=0
     for link in "${links[@]}"; do
         ((i++))
-        echo -e "  ${G}$(_menu_badge "$i")${NC} [${link%%://*}] $(get_link_name "$link")"
+        _item "$i" "[${link%%://*}] $(get_link_name "$link")"
     done
 
     echo ""
@@ -16846,17 +17112,13 @@ PYEOF
 
 # 删除外部节点
 delete_external_node() {
-    echo ""
-    _line
-    echo -e "  ${W}删除外部节点${NC}"
-    _line
-    echo -e "  ${G}$(_menu_badge "1")${NC} 删除分享链接"
-    echo -e "  ${G}$(_menu_badge "2")${NC} 删除订阅链接"
-    echo -e "  ${G}$(_menu_badge "3")${NC} 清空所有外部节点"
-    echo -e "  ${G}$(_menu_badge "0")${NC} 返回"
-    _line
+    _menu_header "删除外部节点"
+    _item "1" "删除分享链接"
+    _item "2" "删除订阅链接"
+    _item "3" "清空所有外部节点"
+    _menu_footer
 
-    read -rp "  请选择: " choice
+    _menu_prompt choice || return 1
 
     case "$choice" in
         1)
@@ -16867,7 +17129,7 @@ delete_external_node() {
                 [[ -z "$link" || "$link" == \#* ]] && continue
                 ((idx++))
                 local name=$(get_link_name "$link")
-                echo -e "  ${G}$(_menu_badge "$idx")${NC} $name"
+                _item "$idx" "$name"
             done < "$EXTERNAL_LINKS_FILE"
             echo ""
             read -rp "  输入序号删除 (0 取消): " del_idx
@@ -16884,7 +17146,7 @@ delete_external_node() {
             while IFS= read -r url || [[ -n "$url" ]]; do
                 [[ -z "$url" || "$url" == \#* ]] && continue
                 ((idx++))
-                echo -e "  ${G}$(_menu_badge "$idx")${NC} $url"
+                _item "$idx" "$url"
             done < "$EXTERNAL_SUBS_FILE"
             echo ""
             read -rp "  输入序号删除 (0 取消): " del_idx
@@ -16897,7 +17159,7 @@ delete_external_node() {
             [[ -f "$CFG/sub.info" ]] && generate_sub_files
             ;;
         3)
-            read -rp "  确认清空所有外部节点? [y/N]: " confirm
+            _menu_confirm confirm "确认清空所有外部节点？" y/N || return 1
             [[ "$confirm" =~ ^[yY]$ ]] || return
             rm -f "$EXTERNAL_LINKS_FILE" "$EXTERNAL_SUBS_FILE"
             rm -rf "$EXTERNAL_CACHE_DIR"
@@ -16911,20 +17173,16 @@ delete_external_node() {
 # 外部节点管理菜单
 manage_external_nodes() {
     while true; do
-        _header
-        echo -e "  ${W}外部节点管理${NC}"
-        _line
+        _menu_header "外部节点管理"
         _item "1" "添加分享链接"
         _item "2" "添加订阅链接"
         _item "3" "查看外部节点"
         _item "4" "重命名外部节点"
         _item "5" "删除外部节点"
         _item "6" "刷新订阅"
-        _line
-        _item "0" "返回"
-        _line
+        _menu_footer
 
-        read -rp "  请选择: " choice
+        _menu_prompt choice || return 1
 
         case "$choice" in
             1) add_external_link ;;
@@ -17767,9 +18025,7 @@ show_sub_links() {
 # 订阅服务管理菜单
 manage_subscription() {
     while true; do
-        _header
-        _section "订阅服务管理"
-        _line
+        _menu_header "订阅服务管理"
 
         if [[ -f "$CFG/sub.info" ]]; then
             # 清除变量避免污染
@@ -17791,10 +18047,9 @@ manage_subscription() {
             _item "1" "启用订阅服务"
             _item "2" "外部节点管理"
         fi
-        _item "0" "返回"
-        _line
+        _menu_footer
 
-        read -rp "  请选择: " choice
+        _menu_prompt choice || return 1
 
         if [[ -f "$CFG/sub.info" ]]; then
             case $choice in
@@ -17851,14 +18106,12 @@ manage_subscription() {
 
 # 交互式配置订阅
 setup_subscription_interactive() {
-    _header
-    echo -e "  ${W}配置订阅服务${NC}"
-    _line
+    _menu_header "配置订阅服务"
 
     # 询问是否重新生成 UUID
     if [[ -f "$CFG/sub_uuid" ]]; then
         echo -e "  ${Y}检测到已有订阅 UUID${NC}"
-        read -rp "  是否重新生成 UUID? [y/N]: " regen_uuid
+        _menu_confirm regen_uuid "是否重新生成 UUID？" y/N || return 1
         if [[ "$regen_uuid" =~ ^[yY]$ ]]; then
             local old_uuid=$(cat "$CFG/sub_uuid")
             reset_sub_uuid
@@ -17900,7 +18153,7 @@ setup_subscription_interactive() {
         # 订阅服务只监听 TCP。
         if _system_port_occupied "$sub_port" subscription; then
             _warn "端口 $sub_port 已被系统占用"
-            read -rp "  是否强制使用? [y/N]: " force
+            _menu_confirm force "是否强制使用？" y/N || return 1
             [[ "$force" =~ ^[yY]$ ]] && break
             continue
         fi
@@ -17918,7 +18171,7 @@ setup_subscription_interactive() {
 
     # HTTPS
     local use_https="true"
-    read -rp "  启用 HTTPS? [Y/n]: " https_choice
+    _menu_confirm https_choice "启用 HTTPS？" Y/n || return 1
     [[ "$https_choice" =~ ^[nN]$ ]] && use_https="false"
 
     # 生成订阅文件
@@ -18103,18 +18356,15 @@ HTMLEOF
 #═══════════════════════════════════════════════════════════════════════════════
 
 show_logs() {
-    _header
-    _section "运行日志"
-    _line
+    _menu_header "运行日志"
 
     _item "1" "查看脚本日志 (最近 50 行)"
     _item "2" "查看 Watchdog 日志 (最近 50 行)"
     _item "3" "查看服务日志 (按协议选择)"
     _item "4" "实时跟踪脚本日志"
-    _item "0" "返回"
-    _line
+    _menu_footer
 
-    read -rp "  请选择: " log_choice
+    _menu_prompt log_choice || return 1
 
     case $log_choice in
         1)
@@ -18172,8 +18422,8 @@ show_service_logs() {
         _item "$i" "$service"
     done
     ((i > 0)) || { _warn '未安装任何协议'; return; }
-    _item 0 返回
-    read -rp '  请选择: ' choice || return
+    _menu_footer
+    _menu_prompt choice || return
     [[ "$choice" != 0 ]] || return
     [[ "$choice" =~ ^[1-9][0-9]*$ ]] && ((choice <= i)) || return 1
     service="${services[choice-1]}"
@@ -18226,13 +18476,12 @@ _select_protocol_for_users() {
         ((i++))
     done <<< "$rows"
 
-    _item "0" "返回"
-    _line
+    _menu_footer
 
     [[ ${#proto_array[@]} -gt 0 ]] || { _err "没有支持用户管理的协议 (Snell v6 使用每端口固定 PSK)"; return 1; }
     local max=$((i-1))
     while true; do
-        read -rp "  请选择 [0-$max]: " choice
+        _menu_prompt choice || return 1
         [[ "$choice" == "0" ]] && return 1
         if [[ "$choice" =~ ^[0-9]+$ ]] && [[ "$choice" -ge 1 ]] && [[ "$choice" -le "$max" ]]; then
             SELECTED_CORE="${proto_array[$((choice-1))]%%:*}"
@@ -18327,7 +18576,7 @@ _show_user_share_links() {
     proto_name=$(get_protocol_name "$proto")
 
     while true; do
-        _header
+        _menu_clear
         _share_ui_heading "用户分享 · $proto_name" '选择用户查看链接、Surge 配置与二维码。'
         local stats
         stats=$(db_user_share_records "$core" "$proto") || return 1
@@ -18353,7 +18602,7 @@ _show_user_share_links() {
         _share_ui_line '[A]  展示全部用户链接与配置    [0]  返回' "$D"
         printf '
 '
-        read -rp "  请选择 [1-$((idx-1))/A/0]: " choice || return
+        _menu_prompt choice || return
 
         case "$choice" in
             0) return ;;
@@ -18389,7 +18638,7 @@ _select_user_routing() {
 
     echo ""
     _line
-    echo -e "  ${W}选择用户路由${NC}"
+    _group_label "选择用户路由"
     echo -e "  ${D}用户级路由优先于全局分流规则${NC}"
     _line
 
@@ -18397,18 +18646,18 @@ _select_user_routing() {
     local options=()
 
     # 选项1: 使用全局规则
-    echo -e "  ${G}$(_menu_badge "1")${NC} 使用全局规则 (默认)"
+    _item "1" "使用全局规则"
     options+=("")
     ((idx++))
 
     # 选项2: 直连
-    echo -e "  ${G}$(_menu_badge "$idx")${NC} 直连"
+    _item "$idx" "直连"
     options+=("direct")
     ((idx++))
 
     # 选项3: WARP (仅当已安装时显示)
     if warp_status &>/dev/null || [[ -f "/usr/local/bin/warp-go" ]] || command -v warp-cli &>/dev/null; then
-        echo -e "  ${G}$(_menu_badge "$idx")${NC} WARP 代理"
+        _item "$idx" "WARP 代理"
         options+=("warp")
         ((idx++))
     fi
@@ -18420,7 +18669,7 @@ _select_user_routing() {
             echo -e "  ${D}──链式代理节点──${NC}"
             while IFS= read -r node; do
                 [[ -z "$node" ]] && continue
-                echo -e "  ${G}$(_menu_badge "$idx")${NC} 链路→$node"
+                _item "$idx" "链路→$node"
                 options+=("chain:$node")
                 ((idx++))
             done <<< "$chain_nodes"
@@ -18434,19 +18683,18 @@ _select_user_routing() {
             echo -e "  ${D}──负载均衡组──${NC}"
             while IFS= read -r group; do
                 [[ -z "$group" ]] && continue
-                echo -e "  ${G}$(_menu_badge "$idx")${NC} 负载→$group"
+                _item "$idx" "负载→$group"
                 options+=("balancer:$group")
                 ((idx++))
             done <<< "$balancers"
         fi
     fi
 
-    echo -e "  ${G}$(_menu_badge "0")${NC} 取消"
-    _line
+    _menu_footer "取消"
 
     local max=$((idx-1))
     while true; do
-        read -rp "  请选择 [0-$max]: " choice
+        _menu_prompt choice || return 1
         [[ "$choice" == "0" ]] && return 1
 
         if [[ "$choice" =~ ^[0-9]+$ ]] && [[ "$choice" -ge 1 ]] && [[ "$choice" -le "$max" ]]; then
@@ -18456,7 +18704,7 @@ _select_user_routing() {
             if [[ "$SELECTED_ROUTING" == "warp" ]]; then
                 if ! warp_status &>/dev/null && [[ ! -f "/usr/local/bin/warp-go" ]] && ! command -v warp-cli &>/dev/null; then
                     _warn "WARP 未安装"
-                    read -rp "  是否现在安装 WARP? [Y/n]: " install_warp
+                    _menu_confirm install_warp "是否现在安装 WARP？" Y/n || return 1
                     if [[ ! "$install_warp" =~ ^[nN]$ ]]; then
                         install_warp_go
                         if ! warp_status &>/dev/null; then
@@ -18485,10 +18733,7 @@ _set_user_routing() {
     local users=$(db_list_users "$core" "$proto")
     [[ -z "$users" ]] && { _err "没有用户"; return; }
 
-    echo ""
-    _line
-    echo -e "  ${W}修改用户路由 - $proto_name${NC}"
-    _line
+    _menu_header "修改用户路由 · $proto_name"
 
     local i=1
     local user_array=()
@@ -18501,12 +18746,11 @@ _set_user_routing() {
         ((i++))
     done <<< "$users"
 
-    _item "0" "返回"
-    _line
+    _menu_footer
 
     local max=$((i-1))
     while true; do
-        read -rp "  选择用户 [0-$max]: " choice
+        _menu_prompt choice || return 1
         [[ "$choice" == "0" ]] && return
         if [[ "$choice" =~ ^[0-9]+$ ]] && [[ "$choice" -ge 1 ]] && [[ "$choice" -le "$max" ]]; then
             local name="${user_array[$((choice-1))]}"
@@ -18539,10 +18783,7 @@ _add_user() {
         return 1
     fi
 
-    echo ""
-    _line
-    echo -e "  ${W}添加用户 - $proto_name${NC}"
-    _line
+    _menu_header "添加用户 · $proto_name"
 
     # 输入用户名
     local name
@@ -18622,7 +18863,7 @@ _add_user() {
     echo ""
     local config_routing=''
     if [[ "$core" != xray ]]; then
-        read -rp "  是否为此用户配置专属路由? [y/N]: " config_routing
+        _menu_confirm config_routing "是否为此用户配置专属路由？" y/N || return 1
     fi
     if [[ "$config_routing" =~ ^[yY]$ ]]; then
         if _select_user_routing; then
@@ -18645,7 +18886,7 @@ _add_user() {
         _warn "添加用户将启用 SS2022 多用户认证，原单段密码将失效，请同步刷新客户端订阅。"
     fi
 
-    read -rp "  确认添加? [Y/n]: " confirm
+    _menu_confirm confirm "确认添加？" Y/n || return 1
     [[ "$confirm" =~ ^[nN]$ ]] && return
 
     # 添加到数据库 (包含 expire_date)
@@ -18680,10 +18921,7 @@ _delete_user() {
     local users=$(db_list_users "$core" "$proto")
     [[ -z "$users" ]] && { _err "没有用户可删除"; return; }
 
-    echo ""
-    _line
-    echo -e "  ${W}删除用户 - $proto_name${NC}"
-    _line
+    _menu_header "删除用户 · $proto_name"
 
     local i=1
     local user_array=()
@@ -18694,12 +18932,11 @@ _delete_user() {
         ((i++))
     done <<< "$users"
 
-    _item "0" "返回"
-    _line
+    _menu_footer
 
     local max=$((i-1))
     while true; do
-        read -rp "  选择要删除的用户 [0-$max]: " choice
+        _menu_prompt choice || return 1
         [[ "$choice" == "0" ]] && return
         if [[ "$choice" =~ ^[0-9]+$ ]] && [[ "$choice" -ge 1 ]] && [[ "$choice" -le "$max" ]]; then
             local name="${user_array[$((choice-1))]}"
@@ -18712,7 +18949,7 @@ _delete_user() {
             fi
 
             # 确认删除
-            read -rp "  确认删除用户 $name? [y/N]: " confirm
+            _menu_confirm confirm "确认删除用户 $name？" y/N || return 1
             [[ ! "$confirm" =~ ^[yY]$ ]] && return
 
             if db_del_user "$core" "$proto" "$name"; then
@@ -18750,10 +18987,7 @@ _toggle_user() {
     local users=$(db_list_users "$core" "$proto")
     [[ -z "$users" ]] && { _err "没有用户"; return; }
 
-    echo ""
-    _line
-    echo -e "  ${W}启用/禁用用户 - $proto_name${NC}"
-    _line
+    _menu_header "启用/禁用用户 · $proto_name"
 
     local i=1
     local user_array=()
@@ -18767,12 +19001,11 @@ _toggle_user() {
         ((i++))
     done <<< "$users"
 
-    _item "0" "返回"
-    _line
+    _menu_footer
 
     local max=$((i-1))
     while true; do
-        read -rp "  选择用户 [0-$max]: " choice
+        _menu_prompt choice || return 1
         [[ "$choice" == "0" ]] && return
         if [[ "$choice" =~ ^[0-9]+$ ]] && [[ "$choice" -ge 1 ]] && [[ "$choice" -le "$max" ]]; then
             local name="${user_array[$((choice-1))]}"
@@ -18805,10 +19038,7 @@ _set_user_expire_date() {
     local users=$(db_list_users "$core" "$proto")
     [[ -z "$users" ]] && { _err "没有用户"; return; }
 
-    echo ""
-    _line
-    echo -e "  ${W}设置到期日期 - $proto_name${NC}"
-    _line
+    _menu_header "设置到期日期 · $proto_name"
 
     local i=1
     local user_array=()
@@ -18829,12 +19059,11 @@ _set_user_expire_date() {
         ((i++))
     done <<< "$users"
 
-    _item "0" "返回"
-    _line
+    _menu_footer
 
     local max=$((i-1))
     while true; do
-        read -rp "  选择用户 [0-$max]: " choice
+        _menu_prompt choice || return 1
         [[ "$choice" == "0" ]] && return
         if [[ "$choice" =~ ^[0-9]+$ ]] && [[ "$choice" -ge 1 ]] && [[ "$choice" -le "$max" ]]; then
             local name="${user_array[$((choice-1))]}"
@@ -18867,7 +19096,7 @@ _set_user_expire_date() {
                 # 如果用户之前被禁用且设置了有效期，询问是否启用
                 local enabled=$(db_get_user_field "$core" "$proto" "$name" "enabled")
                 if [[ "$enabled" != "true" && -n "$new_expire" ]]; then
-                    read -rp "  用户当前已禁用，是否启用? [y/N]: " enable_now
+                    _menu_confirm enable_now "用户当前已禁用，是否启用？" y/N || return 1
                     if [[ "$enable_now" =~ ^[yY]$ ]]; then
                         if db_set_user_enabled "$core" "$proto" "$name" true; then
                             _ok "用户已启用"
@@ -18904,10 +19133,7 @@ _select_tg_bind_user() {
     users=$(db_list_users "$core" "$proto")
     [[ -n "$users" ]] || { _err "该协议没有可绑定用户"; return 1; }
 
-    echo ""
-    _line
-    echo -e "  ${W}选择绑定用户 - $(get_protocol_name "$proto")${NC}"
-    _line
+    _menu_header "选择绑定用户 · $(get_protocol_name "$proto")"
     local i=1 user_array=()
     while IFS= read -r user; do
         [[ -z "$user" ]] && continue
@@ -18926,11 +19152,10 @@ _select_tg_bind_user() {
         _err "该协议没有受管用户；请先在用户管理中添加用户"
         return 1
     fi
-    _item "0" "返回"
-    _line
+    _menu_footer
 
     local choice max=${#user_array[@]}
-    read -rp "  选择用户 [0-$max]: " choice
+    _menu_prompt choice || return 1
     [[ "$choice" == "0" ]] && return 1
     [[ "$choice" =~ ^[0-9]+$ && "$choice" -ge 1 && "$choice" -le "$max" ]] || {
         _err "无效选择"
@@ -18966,10 +19191,7 @@ _tg_generate_user_bind_code() {
 _tg_show_user_bindings() {
     local bindings
     bindings=$(db_list_tg_user_bindings)
-    echo ""
-    _line
-    echo -e "  ${W}Telegram 用户绑定${NC}"
-    _line
+    _menu_header "Telegram 用户绑定"
     if [[ -z "$bindings" ]]; then
         echo -e "  ${D}暂无绑定${NC}"
         return
@@ -18988,21 +19210,17 @@ _tg_unbind_user() {
     bindings=$(db_list_tg_user_bindings)
     [[ -n "$bindings" ]] || { _warn "暂无已绑定用户"; return; }
     local entries=() core proto name chat_id username bound_at index=1
-    echo ""
-    _line
-    echo -e "  ${W}解除 Telegram 用户绑定${NC}"
-    _line
+    _menu_header "解除 Telegram 用户绑定"
     while IFS='|' read -r core proto name chat_id username bound_at; do
         [[ -z "$name" ]] && continue
         _item "$index" "$(get_protocol_name "$proto") / $name ${D}($chat_id)${NC}"
         entries+=("$core|$proto|$name")
         ((index++))
     done <<< "$bindings"
-    _item "0" "返回"
-    _line
+    _menu_footer
 
     local choice max=${#entries[@]} selected
-    read -rp "  选择用户 [0-$max]: " choice
+    _menu_prompt choice || return 1
     [[ "$choice" == "0" ]] && return
     [[ "$choice" =~ ^[0-9]+$ && "$choice" -ge 1 && "$choice" -le "$max" ]] || {
         _err "无效选择"
@@ -19035,9 +19253,7 @@ _configure_tg_user_bot() {
         fi
         binding_count=$(db_list_tg_user_bindings | awk 'NF{n++} END{print n+0}')
 
-        _header
-        echo -e "  ${W}TG 用户查询机器人${NC}"
-        _dline
+        _menu_header "TG 用户查询机器人"
         echo -e "  用户机器人: $bot_status"
         echo -e "  轮询任务: $cron_status"
         echo -e "  已绑定用户: ${G}$binding_count${NC}"
@@ -19054,11 +19270,10 @@ _configure_tg_user_bot() {
         _item "4" "解除用户绑定"
         _item "5" "立即处理机器人消息"
         _item "6" "查看机器人命令"
-        _item "0" "返回"
-        _line
+        _menu_footer
 
         local choice response bot_username
-        read -rp "  请选择: " choice
+        _menu_prompt choice || return 1
         case "$choice" in
             1)
                 if [[ "$enabled" == "true" ]]; then
@@ -19114,15 +19329,15 @@ _configure_tg_notify() {
     init_tg_config
     local choice value enabled
     while true; do
-        _header
+        _menu_header "TG 通知配置"
         _item 1 "设置 Bot Token"
         _item 2 "设置 Chat ID"
         _item 3 "测试发送"
         _item 4 "启用/禁用到期通知"
         _item 7 "设置服务器名"
         _item 8 "用户绑定与账号查询机器人"
-        _item 0 "返回"
-        read -rp "  请选择: " choice || return
+        _menu_footer
+        _menu_prompt choice || return
         case "$choice" in
             1) read -rsp "  Bot Token: " value; echo; [[ -z "$value" ]] || tg_set_config bot_token "$value" ;;
             2) read -rp "  Chat ID: " value; [[ -z "$value" ]] || tg_set_config chat_id "$value" ;;
@@ -19161,7 +19376,7 @@ _restore_ss2022_single_key() {
     [[ -n "$port" ]] || return 0
     [[ "$port" =~ ^[0-9]+$ && $'\n'"$ports"$'\n' == *$'\n'"$port"$'\n'* ]] || { _err "端口无效"; return 1; }
     _warn "端口 $port 将恢复原单段密码，当前双段密码将失效。"
-    read -rp "  确认恢复？[y/N]: " confirm || return 1
+    _menu_confirm confirm "确认恢复？" y/N || return 1
     [[ "$confirm" =~ ^[yY]$ ]] || return 0
     _apply_singbox_vless_config '{}' restore-single "$port" ss2022 || { _err "恢复失败"; return 1; }
     _ok "已恢复单段密码，请刷新已发布的订阅并更新客户端。"
@@ -19170,9 +19385,7 @@ _restore_ss2022_single_key() {
 # 用户管理主菜单
 manage_users() {
     while true; do
-        _header
-        _section "用户管理"
-        _line
+        _menu_header "用户管理"
 
         # 单次 jq 统计所有已安装协议的用户数
         local rows core proto user_count proto_name
@@ -19198,10 +19411,9 @@ manage_users() {
         _item "k" "恢复 SS2022 原单段密码"
         _line
         _item "t" "TG 通知配置"
-        _item "0" "返回"
-        _line
+        _menu_footer
 
-        read -rp "  请选择: " choice
+        _menu_prompt choice || return 1
         case $choice in
             k) _restore_ss2022_single_key; _pause ;;
             1)
@@ -19500,35 +19712,29 @@ realm_restart_service() {
 realm_add_rule() {
     install_realm_binary || return 1
     ensure_realm_dir
-    echo ""
-    _line
-    echo -e "  ${W}转发后端选择${NC}"
-    _line
+    _menu_header "转发后端选择"
     _item "1" "Realm"
-    _item "0" "返回"
-    echo ""
+    _menu_footer
     local backend_choice
-    read -rp "  请选择 [1]: " backend_choice
+    _menu_prompt backend_choice 1 '^[01]$' || return 1
     backend_choice="${backend_choice:-1}"
     [[ "$backend_choice" == "0" ]] && return 0
     [[ "$backend_choice" != "1" ]] && { _err "无效选择"; return 1; }
 
     local remark transport_choice transport listen_host listen_port remote_host remote_port
     read -rp "  规则备注: " remark
-    echo ""
-    _line
-    echo -e "  ${W}协议类型${NC}"
-    _line
+    _menu_header "协议类型"
     _item "1" "TCP"
     _item "2" "UDP"
     _item "3" "TCP + UDP"
-    echo ""
-    read -rp "  请选择 [1]: " transport_choice
+    _menu_footer "取消"
+    _menu_prompt transport_choice 1 '^[0-3]$' || return 1
     transport_choice="${transport_choice:-1}"
     case "$transport_choice" in
         1) transport='tcp' ;;
         2) transport='udp' ;;
         3) transport='tcp+udp' ;;
+        0) return 0 ;;
         *) _err "无效选择"; return 1 ;;
     esac
     read -rp "  监听地址 [0.0.0.0]: " listen_host
@@ -19547,7 +19753,7 @@ realm_add_rule() {
     echo -e "  ${C}监听:${NC} ${G}${listen_host}:${listen_port}${NC}"
     echo -e "  ${C}目标:${NC} ${G}${remote_host}:${remote_port}${NC}"
     echo ""
-    read -rp "  确认创建? [Y/n]: " confirm
+    _menu_confirm confirm "确认创建？" Y/n || return 1
     [[ "$confirm" =~ ^[nN]$ ]] && return 0
     if ! python3 - "$REALM_RULES_FILE" "$remark" "$transport" "$listen_host" "$listen_port" "$remote_host" "$remote_port" <<'PY2'
 import json, sys
@@ -19578,10 +19784,7 @@ realm_list_rules() {
     ensure_realm_dir
     local count
     count=$(jq 'length' "$REALM_RULES_FILE" 2>/dev/null || echo 0)
-    echo ""
-    _line
-    echo -e "  ${W}转发规则${NC}"
-    _line
+    _menu_header "转发规则"
     [[ "$count" == "0" ]] && { echo -e "  ${D}暂无规则${NC}"; _line; return 0; }
     python3 - "$REALM_RULES_FILE" <<'PY2'
 import json, sys
@@ -19589,7 +19792,7 @@ from pathlib import Path
 p=Path(sys.argv[1])
 rules=json.loads(p.read_text()) if p.exists() else []
 for i, r in enumerate(rules, 1):
-    print(f"{i}) {r.get('remark') or '未命名'}")
+    print(f"  {f'[{i}]':<4} {r.get('remark') or '未命名'}")
     print(f"   后端: {r.get('backend','realm')}")
     print(f"   协议: {r.get('transport','tcp')}")
     print(f"   监听: {r.get('listen_host','0.0.0.0')}:{r.get('listen_port','')}")
@@ -19607,11 +19810,13 @@ realm_delete_rule() {
     [[ "$count" == "0" ]] && { _warn "暂无规则可删除"; return 0; }
     realm_list_rules
     local idx
-    read -rp "  选择要删除的规则编号 [1-${count}]，0返回: " idx
+    _item 0 "返回"
+    _line
+    _menu_prompt idx || return 1
     [[ "$idx" == "0" ]] && return 0
     [[ ! "$idx" =~ ^[0-9]+$ ]] && { _err "无效选择"; return 1; }
     ((idx>=1 && idx<=count)) || { _err "超出范围"; return 1; }
-    read -rp "  确认删除? [y/N]: " confirm
+    _menu_confirm confirm "确认删除？" y/N || return 1
     [[ ! "$confirm" =~ ^[yY]$ ]] && return 0
     python3 - "$REALM_RULES_FILE" "$idx" <<'PY2'
 import json, sys
@@ -19627,9 +19832,7 @@ PY2
 
 realm_status_logs_menu() {
     while true; do
-        _header
-        echo -e "  ${W}转发状态 / 日志${NC}"
-        _line
+        _menu_header "转发状态 / 日志"
         if check_cmd realm; then
             echo -e "  ${G}Realm 已安装${NC}: $(realm --version 2>/dev/null | head -n1)"
         else
@@ -19646,14 +19849,11 @@ realm_status_logs_menu() {
         _item "1" "查看服务状态"
         _item "2" "查看最近日志"
         _item "3" "重启转发服务"
-        _item "0" "返回"
-        _line
-        read -rp "  请选择: " choice
+        _menu_footer
+        _menu_prompt choice || return 1
         case "$choice" in
             1)
-                _header
-                echo -e "  ${W}转发状态${NC}"
-                _line
+                _menu_header "转发状态"
                 local service_state="未运行"
                 if svc status "$REALM_SVC" >/dev/null 2>&1 || systemctl is-active --quiet "$REALM_SVC" 2>/dev/null; then
                     service_state="运行中"
@@ -19698,9 +19898,7 @@ realm_status_logs_menu() {
                 _pause
                 ;;
             2)
-                _header
-                echo -e "  ${W}Realm 最近日志${NC}"
-                _line
+                _menu_header "Realm 最近日志"
                 if [[ "$DISTRO" == "alpine" ]]; then
                     rc-service "$REALM_SVC" status 2>/dev/null || true
                 else
@@ -19709,9 +19907,7 @@ realm_status_logs_menu() {
                 _pause
                 ;;
             3)
-                _header
-                echo -e "  ${W}重启转发服务${NC}"
-                _line
+                _menu_header "重启转发服务"
                 if realm_restart_service; then
                     _ok "重启完成"
                 else
@@ -19726,9 +19922,7 @@ realm_status_logs_menu() {
 }
 
 iperf3_status_menu() {
-    _header
-    echo -e "  ${W}iPerf3 状态${NC}"
-    _line
+    _menu_header "iPerf3 状态"
     local iperf_pid=""
     [[ -f "$CFG/iperf3.pid" ]] && iperf_pid=$(cat "$CFG/iperf3.pid" 2>/dev/null)
     if [[ "$iperf_pid" =~ ^[0-9]+$ ]] && kill -0 "$iperf_pid" 2>/dev/null; then
@@ -19742,9 +19936,7 @@ iperf3_status_menu() {
 }
 
 stop_iperf3_server_menu() {
-    _header
-    echo -e "  ${W}停止 iPerf3 服务端${NC}"
-    _line
+    _menu_header "停止 iPerf3 服务端"
     local iperf_pid=""
     [[ -f "$CFG/iperf3.pid" ]] && iperf_pid=$(cat "$CFG/iperf3.pid" 2>/dev/null)
     if [[ "$iperf_pid" =~ ^[0-9]+$ ]] && kill -0 "$iperf_pid" 2>/dev/null; then
@@ -19807,9 +19999,7 @@ start_iperf3_server_menu() {
 
 manage_port_forwarding() {
     while true; do
-        _header
-        echo -e "  ${W}端口转发${NC}"
-        _line
+        _menu_header "端口转发 · Realm"
         _item "1" "新建转发规则"
         _item "2" "查看转发规则"
         _item "3" "删除转发规则"
@@ -19817,9 +20007,8 @@ manage_port_forwarding() {
         _item "5" "启动 iPerf3 服务端"
         _item "6" "查看 iPerf3 状态"
         _item "7" "停止 iPerf3 服务端"
-        _item "0" "返回"
-        _line
-        read -rp "  请选择: " choice
+        _menu_footer
+        _menu_prompt choice || return 1
         case "$choice" in
             1) realm_add_rule; _pause ;;
             2) realm_list_rules; _pause ;;
@@ -19835,9 +20024,7 @@ manage_port_forwarding() {
 }
 
 run_nftables_port_forwarding() {
-    _header
-    echo -e "  ${W}nftables 端口转发${NC}"
-    _line
+    _menu_header "nftables 端口转发"
 
     local script_url="https://raw.githubusercontent.com/${SCRIPT_SOURCE_REPO}/${SCRIPT_SOURCE_REF}/nft.sh"
     local script_dir="$CFG/tools/nft-forward"
@@ -19884,15 +20071,12 @@ run_nftables_port_forwarding() {
 
 manage_port_forwarding_backends() {
     while true; do
-        _header
-        echo -e "  ${W}端口转发${NC}"
-        _line
+        _menu_header "端口转发"
         _item "1" "Realm 转发"
         _item "2" "nftables 转发 (nftm)"
         _item "3" "更新并打开 nftm"
-        _item "0" "返回"
-        _line
-        read -rp "  请选择: " choice
+        _menu_footer
+        _menu_prompt choice || return 1
         case "$choice" in
             1) manage_port_forwarding ;;
             2) run_nftables_port_forwarding || _pause ;;
@@ -19908,19 +20092,16 @@ manage_port_forwarding_backends() {
 #═══════════════════════════════════════════════════════════════════════════════
 
 select_script_update_channel() {
-    _header
-    echo -e "  ${W}脚本更新渠道${NC}"
-    _line
+    _menu_header "脚本更新渠道"
     _item "1" "稳定版 ${D}(main，默认)${NC}"
     _item "2" "测试版 ${Y}(dev)${NC}"
     _item "3" "强制更新稳定版 (main，允许同版本覆盖)"
     _item "4" "强制更新测试版 (dev，允许相同内容覆盖)"
-    _item "0" "返回"
-    _line
+    _menu_footer
 
     local choice
     while true; do
-        read -rp "  请选择更新渠道 [1]: " choice || return 1
+        _menu_prompt choice 1 || return 1
         choice="${choice:-1}"
         case "$choice" in
             1|3) SELECTED_SCRIPT_UPDATE_CHANNEL="stable" ;;
@@ -19985,9 +20166,7 @@ _update_script_from_channel() (
     ref=$(_script_update_ref "$channel") || { _err "未知脚本更新渠道: $channel"; return 1; }
     [[ "$channel" == dev ]] && channel_label="测试版 (dev)" || channel_label="稳定版 (main)"
 
-    _header
-    echo -e "  ${W}脚本更新 - ${channel_label}${NC}"
-    _line
+    _menu_header "脚本更新 · ${channel_label}"
     echo -e "  当前运行版本: ${G}v${VERSION}${NC}"
     _info "检查${channel_label}..."
 
@@ -20119,6 +20298,7 @@ do_update() {
     fi
 
     if _update_script_from_channel "$channel" "$force"; then
+        _ensure_default_rule_timer
         exit 0
     else
         rc=$?
@@ -20170,6 +20350,7 @@ main_menu() {
 
     # 自动更新系统脚本 (确保 vless 命令始终是最新版本)
     _auto_update_system_script
+    _ensure_default_rule_timer
 
     # 兼容旧定时规则：补齐 cron PATH，并确认守护进程确实运行。
     repair_scheduled_jobs
@@ -20224,7 +20405,7 @@ main_menu() {
             # 多协议服务端菜单（按功能分区，编号保持不变）
             _group_label "协议与用户"
             _item "1" "安装新协议 ${D}(多协议共存)${NC}"
-            _item "2" "核心版本管理 ${D}(Sing-box / Xray / Snell)${NC}"
+            _item "2" "核心版本管理 ${D}(sing-box / Xray / Snell)${NC}"
             _item "3" "卸载指定协议"
             _item "4" "用户管理 ${D}(多用户 / 到期 / 通知)${NC}"
             echo ""
@@ -20253,11 +20434,9 @@ main_menu() {
             [[ -n "$script_update_ver" ]] && script_update_item="检查脚本更新 ${Y}[有更新 v${script_update_ver}]${NC}"
             _item "4" "$script_update_item"
         fi
-        _line
-        _item "0" "退出"
-        _line
+        _menu_footer "退出"
 
-        read -rp "  请选择: " choice || exit 0
+        _menu_prompt choice || exit 0
 
         local skip_pause=false
         if [[ -n "$installed" ]]; then
@@ -20301,6 +20480,11 @@ dispatch_cli() {
         init_db
         init_tg_config
         tg_poll_user_bot
+        exit $?
+        ;;
+    --update-rules)
+        check_root
+        _run_rule_updates
         exit $?
         ;;
     --check-expire)
@@ -20353,6 +20537,7 @@ dispatch_cli() {
         echo "  --tg-bot-poll        处理 Telegram 用户机器人消息 (用于定时任务)"
         echo "  --check-expire       检查并禁用过期用户 (用于定时任务)"
         echo "  --setup-expire-cron  安装过期检查定时任务"
+        echo "  --update-rules       刷新两个内核当前引用的规则集"
         echo "  --help, -h           显示帮助信息"
         echo ""
         echo "无参数时启动交互式菜单"

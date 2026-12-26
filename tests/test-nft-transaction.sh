@@ -37,3 +37,11 @@ reload_rules
 [[ -f "$TMP/applied" && ! -f "$CONF_FILE.previous" ]]
 grep -q 'dnat to 192.0.2.2:443' "$CONF_FILE"
 printf 'ok - nft candidate validation and atomic replacement preserve running rules and persistence on failure\n'
+
+# No startup or firewall calls. Both exit keys must leave the menu immediately.
+show_runtime_status() { :; }
+for key in 0 7; do
+    (main_menu <<<"$key"; exit 1) >"$TMP/menu"
+    grep -Fq '[0]  退出' "$TMP/menu"
+done
+printf 'ok - nft menu accepts both exit keys\n'

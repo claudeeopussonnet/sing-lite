@@ -224,6 +224,17 @@ update_xray_rules
 [[ "$(readlink "$CFG/xray-rules")" != "$(cat "$TEST_TMP/previous-link")" ]] || fail 'manual update did not switch resources'
 printf 'ok - resource/DB/config rollback on check, service-file and restart failures; stopped service stays stopped\n'
 
+(
+    XRAY_RUNNING=true
+    previous=$(readlink "$CFG/xray-rules")
+    _run_rule_updates
+    [[ "$(readlink "$CFG/xray-rules")" == "$previous" && ! -s "$TEST_TMP/services" ]] || fail 'unchanged DAT triggered activation'
+    grep -q 成功 "$CFG/xray-rules.status"
+    echo bad >"$CFG/xray-rules/geosite.dat"
+    _run_rule_updates
+    [[ ! -d "$previous" && "$(readlink "$CFG/xray-rules")" != "$previous" ]]
+    grep -q 'restart:sing-xray' "$TEST_TMP/services"
+)
 save_state
 for failure in download checksum missing missing-ip broken; do
     DOWNLOAD_FAILURE=false; BAD_CHECKSUM=false; RELEASE=good
@@ -424,7 +435,7 @@ printf 'ok - shared WARP changes roll back both cores and preserve both stopped 
             assert_state
             [[ "$XRAY_RUNNING" == true && ! -s "$TEST_TMP/menu-success" ]] || fail 'failed menu edit reported success or lost runtime'
             tail -n 9 "$TEST_TMP/menu-failure" >"$TEST_TMP/menu-redraw"
-            grep -q 'X → 直连' "$TEST_TMP/menu-redraw" || fail 'failed menu edit displayed uncommitted rules'
+            grep -q 'X（Twitter） → 直连' "$TEST_TMP/menu-redraw" || fail 'failed menu edit displayed uncommitted rules'
         done
     done
     XRAY_RUNNING=false
@@ -445,7 +456,7 @@ printf 'ok - shared WARP changes roll back both cores and preserve both stopped 
     assert_state
 
     previous_link=$(readlink "$CFG/xray-rules")
-    configure_xray_routing_rules <<< $'4\n0' >"$TEST_TMP/menu-update"
+    _manage_rule_updates xray <<< $'1\n0' >"$TEST_TMP/menu-update"
     [[ "$(readlink "$CFG/xray-rules")" != "$previous_link" ]] || fail 'menu rule update did not publish resources'
     # Removing the final rule immediately restores the default direct config.
     XRAY_RUNNING=true
