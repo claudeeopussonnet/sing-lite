@@ -23,7 +23,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
     exit 1
 fi
 #═══════════════════════════════════════════════════════════════════════════════
-#  sing-lite v1.2.6 [服务端]
+#  sing-lite v1.2.7 [服务端]
 #  官方 sing-box、Xray 与 Surge 原厂 Snell v5/v6。
 #  配置目录 /etc/sing-lite，快捷命令 vless。
 #  适配: Alpine/Debian/Ubuntu/CentOS
@@ -34,7 +34,7 @@ fi
 #  作者地址:https://docs.vaiox.de/
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="1.2.6"
+readonly VERSION="1.2.7"
 readonly AUTHOR="Zyx0rx"
 readonly REPO_URL="https://github.com/claudeeopussonnet/sing-lite"
 readonly SCRIPT_REPO="claudeeopussonnet/sing-lite"
@@ -6533,13 +6533,47 @@ _build_singbox_sukka_ruleset() (
     trap 'exit 143' TERM
     tmp_output=$(mktemp "$root/ruleset/.${tag}.XXXXXX") || return 1
     python3 - "$tmp_source" "$(_singbox_sukka_normalize_tag "$tag")" "$sources" <<'PY'
-import json, subprocess, sys
+import json, re, subprocess, sys, time
 from pathlib import Path
+
+class DownloadError(Exception):
+    pass
+
+def download(url, extra=()):
+    cmd = ['curl', '-fsSL', '--proto', '=https', '--proto-redir', '=https',
+           '--connect-timeout', '10', '--max-time', '45', *extra, url]
+    for attempt in range(2):
+        try:
+            result = subprocess.run(cmd, capture_output=True, timeout=50)
+        except subprocess.TimeoutExpired:
+            code, detail = 28, '请求超时'
+        else:
+            if result.returncode == 0:
+                return result.stdout
+            code = result.returncode
+            detail = result.stderr.decode('utf-8', 'replace').strip()
+        status = re.search(r'\b[45]\d\d\b', detail) if code == 22 else None
+        error = 'HTTP ' + status.group() if status else 'curl ' + str(code) + ' ' + detail[:200]
+        transient = code in (6, 7, 18, 28, 52, 55, 56) or (
+            status and status.group() in ('408', '429', '500', '502', '503', '504'))
+        if attempt or not transient:
+            raise DownloadError(error)
+        print('  ! 下载失败（' + error + '），稍后重试', file=sys.stderr)
+        time.sleep(1)
+
 try:
     url = sys.argv[3]
     print('  ▸ 下载规则源: ' + url, file=sys.stderr)
-    result = subprocess.run(['curl', '-fsSL', '--connect-timeout', '10', '--max-time', '45', url], capture_output=True, timeout=50, check=True)
-    doc = json.loads(result.stdout)
+    prefix = 'https://raw.githubusercontent.com/Yuu518/sing-box-rules/rule_set/'
+    try:
+        payload = download(url)
+    except DownloadError as exc:
+        if not url.startswith(prefix):
+            raise
+        print('  ! GitHub Raw 下载失败（' + str(exc) + '），改用 GitHub API', file=sys.stderr)
+        api = 'https://api.github.com/repos/Yuu518/sing-box-rules/contents/' + url[len(prefix):] + '?ref=rule_set'
+        payload = download(api, ('-H', 'Accept: application/vnd.github.raw+json'))
+    doc = json.loads(payload)
     if not isinstance(doc, dict) or not isinstance(doc.get('version'), int) or not isinstance(doc.get('rules'), list) or not doc['rules']:
         raise ValueError('无效或空的规则集')
     # Fail explicitly if the selected native Yuu files change matching phase.
@@ -6548,7 +6582,7 @@ try:
         if any(not isinstance(r, dict) or not r or set(r) - expected for r in doc['rules']):
             raise ValueError('Yuu 规则的匹配阶段发生变化')
     Path(sys.argv[1]).write_text(json.dumps(doc, ensure_ascii=False))
-except (ValueError, OSError, subprocess.SubprocessError) as exc:
+except (DownloadError, ValueError, OSError, subprocess.SubprocessError) as exc:
     print('  ✗ 规则生成失败: ' + str(exc), file=sys.stderr)
     sys.exit(1)
 PY
@@ -12387,7 +12421,7 @@ _refresh_singbox_locked() (
     mkdir -p "$work/old/ruleset" "$work/old/ruleset-src" "$CFG/ruleset" "$CFG/ruleset-src" || return 1
     while IFS= read -r tag; do
         [[ "$tag" =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
-        _build_singbox_sukka_ruleset "$tag" "$work" || { _err "下载或编译失败 $tag"; return 1; }
+        _build_singbox_sukka_ruleset "$tag" "$work" || { _err "下载或编译失败 $tag，未替换本地规则"; return 1; }
         files+=("ruleset/$tag.srs" "ruleset-src/$tag.json")
         cmp -s "$work/ruleset/$tag.srs" "$CFG/ruleset/$tag.srs" || changed=true
     done <<<"$tags"

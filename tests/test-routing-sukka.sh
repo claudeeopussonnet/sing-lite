@@ -23,6 +23,21 @@ printf '%s\n' "$url" >>"$SUKKA_TEST_DOWNLOADS"
 case "$url" in
     https://ruleset.skk.moe/sing-box/*.json) ;;
     https://raw.githubusercontent.com/Yuu518/sing-box-rules/rule_set/rule_set_ip/twitter.json)
+        case "$SUKKA_TEST_DOWNLOAD_MODE" in
+            raw-fail|both-fail|bad-phase) echo 'curl: (22) The requested URL returned error: 403' >&2; exit 22 ;;
+            retry)
+                if [[ ! -e "$SUKKA_TEST_FIXTURES/retried" ]]; then
+                    touch "$SUKKA_TEST_FIXTURES/retried"
+                    echo 'curl: (22) The requested URL returned error: 503' >&2; exit 22
+                fi ;;
+        esac
+        cat "$SUKKA_TEST_FIXTURES/yuu-ip.json"; exit 0 ;;
+    'https://api.github.com/repos/Yuu518/sing-box-rules/contents/rule_set_ip/twitter.json?ref=rule_set')
+        [[ "$*" == *"Accept: application/vnd.github.raw+json"* ]] || exit 91
+        case "$SUKKA_TEST_DOWNLOAD_MODE" in
+            both-fail) echo 'curl: (22) The requested URL returned error: 404' >&2; exit 22 ;;
+            bad-phase) cat "$SUKKA_TEST_FIXTURES/yuu.json"; exit 0 ;;
+        esac
         cat "$SUKKA_TEST_FIXTURES/yuu-ip.json"; exit 0 ;;
     https://raw.githubusercontent.com/Yuu518/sing-box-rules/*.json)
         cat "$SUKKA_TEST_FIXTURES/yuu.json"; exit 0 ;;
@@ -345,4 +360,28 @@ if [[ -n "$SUKKA_TEST_BINARY" ]]; then printf 'official compile/check: %s\n' "$S
     [[ $(wc -l <"$TEST_TMP/restarts") == 3 ]]
     grep -q 成功 "$CFG/singbox-rules.status"
     echo 'ok - forced refresh, status, unchanged and stopped service, rollback'
+)
+
+(
+    mkdir -p "$TEST_TMP/yuu-stage"
+    for mode in retry raw-fail both-fail bad-phase; do
+        export SUKKA_TEST_DOWNLOAD_MODE="$mode"
+        : >"$SUKKA_TEST_DOWNLOADS"
+        log="$TEST_TMP/$mode.log"
+        if _build_singbox_sukka_ruleset yuu-ip-twitter "$TEST_TMP/yuu-stage/$mode" 2>"$log"; then
+            [[ "$mode" == retry || "$mode" == raw-fail ]] || fail "accepted $mode"
+            assert_json '.rules[0].ip_cidr | length > 0' "$TEST_TMP/yuu-stage/$mode/ruleset-src/yuu-ip-twitter.json"
+        else
+            [[ "$mode" == both-fail || "$mode" == bad-phase ]] || fail "failed $mode"
+            [[ ! -e "$TEST_TMP/yuu-stage/$mode/ruleset/yuu-ip-twitter.srs" ]]
+        fi
+        [[ $(wc -l <"$SUKKA_TEST_DOWNLOADS") == 2 ]]
+        case "$mode" in
+            retry) grep -q 'HTTP 503' "$log" ;;
+            raw-fail) grep -q 'HTTP 403' "$log" ;;
+            both-fail) grep -q 'HTTP 404' "$log" ;;
+            bad-phase) grep -q '匹配阶段发生变化' "$log" ;;
+        esac
+    done
+    echo 'ok - Yuu retry, GitHub API fallback, HTTP diagnostics and phase validation'
 )
